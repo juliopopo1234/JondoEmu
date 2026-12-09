@@ -24,6 +24,7 @@ namespace JondoOpenWorld
         private static long _handoffId;                   // drawn by an extra until the client renders it as current
         private static int _ringVersion;
         private static Transform _player;
+        private static GameObject _playerGo;
         private static Vector2 _lastPlayer, _heading;
         private static float _zoomNow;
         private static int _hopHoldUntil, _camTraceUntil;
@@ -35,6 +36,39 @@ namespace JondoOpenWorld
         }
         public static int CameraHolds;
         private static Vector3? _camBefore;
+        // The camera is the mod's while it stands outdoors: it eases from where the mod put it, never from where the
+        // client's load just put it (its new map's centre, read back for three frames before the world recentred,
+        // and then moved by a whole map: the view jumped to the map left behind and slid back for a second).
+        private static bool _camOwned;
+        private static Vector3? _gameCam;          // where the client's load put the camera, given back if it was a teleport
+        public static int CameraKept;
+        private static int _holdGlideUntil;
+
+        /// <summary>Right after a step of the client's own load: the camera goes back where the mod had it, so the
+        /// frame is not drawn from the new map's centre before the world recentres on it.</summary>
+        internal static void KeepModCamera()
+        {
+            if (_mode == 0 || _indoor || !_camOwned || _cams == null) return;
+            foreach (var t in _camTs)
+            {
+                if (!Alive(t)) continue;
+                var p = PositionOf(t);
+                if (Math.Abs(p.x - _camAt.x) < 0.5f && Math.Abs(p.y - _camAt.y) < 0.5f) continue;
+                _gameCam = p;
+                t.position = new Vector3(_camAt.x, _camAt.y, p.z);
+                CameraKept++;
+            }
+        }
+
+        /// <summary>A teleport or a door: the client frames its new map itself.</summary>
+        internal static void GiveCameraBack()
+        {
+            if (_gameCam.HasValue && _cams != null)
+                foreach (var t in _camTs) if (Alive(t)) t.position = new Vector3(_gameCam.Value.x, _gameCam.Value.y, PositionOf(t).z);
+            if (_gameCam.HasValue) _camAt = _gameCam.Value;
+            _gameCam = null;
+            _camOwned = false;
+        }
 
         private static readonly Il2CppSystem.Collections.Generic.List<GameObject> _rootBuffer = new Il2CppSystem.Collections.Generic.List<GameObject>();
         public static int RootScans;
@@ -76,13 +110,18 @@ namespace JondoOpenWorld
             (Mathf.FloorToInt((x + MapW / 2) / MapW), Mathf.FloorToInt((y - GridCentreY + MapH / 2) / MapH));
 
         /// <summary>The player walked into map newId, drawn at offset shift: move the world by one cell.</summary>
+        private static int _recentredFrame = -1;
+
         private static void Recentre(long newId, Vector3 shift)
         {
             long t0 = Clock();
+            _recentredFrame = _frame;
             // Nothing is culled anew here: every drawn map keeps its pieces as they were, moved by one map. The map
             // the player leaves is drawn by its shadow from now on (shown already if the client's load began).
             if (_keepShadow && ShowShadow(_centerId) && _adoptObjects)
                 try { AdoptObjects(_centerId, ByMap[_centerId]); } catch (Exception ex) { LastShadowError = "adopt: " + ex.Message; }
+            Spend("recentre.adopt", t0);
+            long tr = Clock();
             _ringVersion++;
             ExtraIds.Remove(newId); CsrSeen.Remove(newId);   // its "map rendered" event now belongs to the client
             var newList = Pending.Where(id => id != newId).ToList();
@@ -93,9 +132,9 @@ namespace JondoOpenWorld
                 var off = Wanted[mapId] - shift;
                 var (cx, cy) = CellOf(off);
                 if (mapId != newId && Math.Max(Math.Abs(cx), Math.Abs(cy)) > (_byView ? 4 : KeepRadius) && mapId != _loadingId)
-                { DestroyExtra(mapId); continue; }
+                { long td = Clock(); DestroyExtra(mapId); Spend("recentre.drop", td); continue; }
                 Wanted[mapId] = off;
-                if (ByMap.TryGetValue(mapId, out var r) && r != null && Placed.Contains(r.Pointer)) Place(r, off);
+                if (ByMap.TryGetValue(mapId, out var r) && r != null && Placed.Contains(r.Pointer)) { long tp = Clock(); Place(r, off); Spend("recentre.place", tp); }
             }
             _handoffId = ByMap.ContainsKey(newId) ? newId : 0;
             if (_goal.HasValue) _goal = _goal.Value - shift;
@@ -106,13 +145,23 @@ namespace JondoOpenWorld
             // The client's load has just put the camera on its new map's centre: the view goes back to where the
             // mod's camera was before that, moved with the world (the camera is the mod's while the panorama is on).
             _camAt -= (Vector2)shift;
+            _gameCam = null;
+            ShiftGhost(shift);
+            ShiftStencil(shift);
             foreach (var cam in Camera.allCameras.Where(c => c.orthographic))
                 cam.transform.position = new Vector3(_camAt.x, _camAt.y, cam.transform.position.z);
+            tr = Clock();
             AlignRoots();
+            Spend("recentre.align", tr);
+            tr = Clock();
             Scenery(null);
+            Spend("recentre.scenery", tr);
             Spend("recentre", t0);
-            MelonLogger.Msg($"[OpenWorld] recentre on {newId}, kept {ByMap.Count} maps");
+            MelonLogger.Msg($"[OpenWorld] recentre on {newId}, kept {ByMap.Count} maps; vertices shifted so far {ShiftedVerts} in {BufferShifts} meshes");
         }
+
+        private static int _handoffFrame = -1;
+        public static int HandoffsHeld;
 
         /// <summary>Once the client shows the new current map, the extra that stood in for it goes.</summary>
         private static void FinishHandoff(MapRenderer main)
@@ -134,6 +183,8 @@ namespace JondoOpenWorld
             if (_keepShadow) MakeShadow(_handoffId); else DestroyExtra(_handoffId);
             _handoffId = 0;
             _ringVersion++;
+            _handoffFrame = _frame;
+            HandoffsHeld++;
         }
 
         private static readonly HashSet<long> Failed = new HashSet<long>();   // maps that never finished loading
@@ -183,6 +234,9 @@ namespace JondoOpenWorld
         /// </summary>
         private static void Discover(MapRenderer main)
         {
+            // An instance (an arena, a dungeon room, a duel board) stands at coordinates it shares with many maps
+            // (2,859 at 0,0): the maps around those coordinates are not its surroundings. It is drawn alone.
+            if (IsInstanceMap(main.dfkf)) { InstanceCentres++; return; }
             var cells = new Dictionary<(int, int), MapRenderer>();
             cells[(0, 0)] = main;
             foreach (var (mapId, r) in ByMap)
@@ -202,7 +256,7 @@ namespace JondoOpenWorld
                     for (int dx = -1; dx <= 1; dx++) targets.Add((dx, Math.Sign(_heading.y) * 2));
                 // Nearest to the player first.
                 var p = _lastPlayer;
-                targets = targets.OrderBy(c => (new Vector2(c.x * MapW, c.y * MapH) - p).sqrMagnitude).ToList();
+                targets = targets.OrderBy(c => Vec.Sq(new Vector2(c.x * MapW, c.y * MapH), p)).ToList();
             }
 
             foreach (var c in targets)
@@ -220,12 +274,13 @@ namespace JondoOpenWorld
                     known = true;
                     long said = NeighbourOf(n.dfkf, ddx == 1 ? 0 : ddx == -1 ? 4 : ddy == 1 ? 6 : 2,
                         ddx == 1 ? d.rightNeighbourId : ddx == -1 ? d.leftNeighbourId : ddy == 1 ? d.topNeighbourId : d.bottomNeighbourId);
+                    TakeBorderNeighbour(n.dfkf, ddx == 1 ? 0 : ddx == -1 ? 4 : ddy == 1 ? 6 : 2, said);
                     if (said > 0 && !named.Contains(said)) named.Add(said);
                 }
                 if (!known) continue;
                 // The sides do not always agree (one names no map, or one that cannot be drawn): any side's map
                 // that can be drawn is taken. While another side's map is still loading the cell stays open.
-                long id = named.FirstOrDefault(i => i != main.dfkf && !Failed.Contains(i) && !Wanted.ContainsKey(i) && IsOutdoor(i));
+                long id = named.FirstOrDefault(i => i != main.dfkf && !Failed.Contains(i) && !Wanted.ContainsKey(i) && IsOutdoor(i) && !IsInstanceMap(i));
                 // No passage leads there (a town wall, a cliff): the map that stands at those world coordinates
                 // still shows through, or the view has a black hole where the game world goes on.
                 if (id <= 0 && !waiting) id = MapAtCell(main.dfkf, c);
@@ -270,6 +325,41 @@ namespace JondoOpenWorld
         /// The outdoor map at cell <paramref name="c"/> from <paramref name="centre"/> on the same world map, by its
         /// coordinates (DataCenter MapsCoordinateData): for the cells no scroll passage reaches. 0 when none.
         /// </summary>
+        private static readonly Dictionary<long, bool> InstanceMaps = new Dictionary<long, bool>();
+        public static int InstanceCentres;
+        private const int CrowdedCoordinates = 4;    // other outdoor maps of the same world map at the same coordinates
+
+        /// <summary>
+        /// A map that shares its coordinates with many outdoor maps of its world map and is not the one the world
+        /// map shows there: an instance placed at a convenient spot, not a part of the landscape.
+        /// </summary>
+        internal static bool IsInstanceMap(long id)
+        {
+            if (InstanceMaps.TryGetValue(id, out bool known)) return known;
+            bool instance = false;
+            try
+            {
+                var infos = Il2CppCore.DataCenter.DataCenterModule.mapsInformationDataRoot;
+                var at = infos.GetMapInformationById(id);
+                if (at != null && !at.hasPriorityOnWorldmap)
+                {
+                    var coords = Il2CppCore.DataCenter.DataCenterModule.mapsCoordinatesDataRoot?.GetMapsCoordinateByCoords(at.posX, at.posY);
+                    int others = 0;
+                    if (coords?.mapIds != null)
+                        foreach (long other in coords.mapIds)
+                        {
+                            if (other == id) continue;
+                            var info = infos.GetMapInformationById(other);
+                            if (info != null && info.worldMap == at.worldMap && ++others >= CrowdedCoordinates) break;
+                        }
+                    instance = others >= CrowdedCoordinates;
+                }
+            }
+            catch { }
+            if (InstanceMaps.Count > 2000) InstanceMaps.Clear();
+            return InstanceMaps[id] = instance;
+        }
+
         internal static long MapAtCell(long centre, (int x, int y) c)
         {
             try
@@ -283,7 +373,7 @@ namespace JondoOpenWorld
                 long best = 0;
                 foreach (long id in coords.mapIds)
                 {
-                    if (id == centre || Failed.Contains(id) || Wanted.ContainsKey(id) || !IsOutdoor(id)) continue;
+                    if (id == centre || Failed.Contains(id) || Wanted.ContainsKey(id) || !IsOutdoor(id) || IsInstanceMap(id)) continue;
                     var info = infos.GetMapInformationById(id);
                     if (info == null || info.worldMap != at.worldMap) continue;
                     if (best == 0 || info.hasPriorityOnWorldmap) best = id;
@@ -296,7 +386,7 @@ namespace JondoOpenWorld
         private static int _playerSeen;
         private static Transform Player()
         {
-            if (_player != null && _player.gameObject.activeInHierarchy) { _playerSeen = _frame; return _player; }
+            if (Alive(_player) && Alive(_playerGo) && ActiveInHierarchyOf(_playerGo)) { _playerSeen = _frame; return _player; }
             _player = null;
             if (_frame % 15 != 0) return null;
             var entities = GameObject.Find("entities");
@@ -309,7 +399,7 @@ namespace JondoOpenWorld
             {
                 var c = t.GetChild(i);
                 if (!c.name.StartsWith(prefix) || !long.TryParse(c.name.Substring(prefix.Length), out var id) || id <= 0) continue;
-                if (id == _playerId) { _playerSeen = _frame; return _player = c; }
+                if (id == _playerId) { _playerSeen = _frame; _playerGo = c.gameObject; return _player = c; }
                 if (first == null) { first = c; firstId = id; }
             }
             // The known one is not there: for a moment (its entity is being made again), or for good (another
@@ -317,6 +407,7 @@ namespace JondoOpenWorld
             if (first == null || (_playerId != 0 && _frame < _playerSeen + 300)) return null;
             _playerId = firstId;
             _playerSeen = _frame;
+            _playerGo = first != null ? first.gameObject : null;
             return _player = first;
         }
 
@@ -326,6 +417,7 @@ namespace JondoOpenWorld
         {
             if (_mode == 0)
             {
+                _camOwned = false; _gameCam = null;
                 if (_camBefore.HasValue)
                 {
                     foreach (var cam in Camera.allCameras.Where(c => c.orthographic)) cam.transform.position = _camBefore.Value;
@@ -335,59 +427,82 @@ namespace JondoOpenWorld
             }
             try
             {
-                if (_indoor) { _zoomNow = -1; _camBefore = null; return; }       // no world around: the client frames its map
-                var cams = Camera.allCameras.Where(c => c.orthographic).ToArray();
+                if (_indoor)
+                {
+                    // No world around: the client frames its map, at its own zoom (it does not set it again itself).
+                    if (_camOwned) GiveCameraBack();
+                    if (_zoomNow >= 0)
+                        foreach (var cam in Camera.allCameras.Where(c => c.orthographic)) cam.orthographicSize = ClientZoom;
+                    _zoomNow = -1; _camBefore = null;
+                    return;
+                }
+                // The cameras, their transforms and the aspect are kept: each read comes back boxed through the bridge.
+                if (_cams == null || _frame - _camsAt >= 60 || _cams.Any(c => !Alive(c)))
+                {
+                    _cams = Camera.allCameras.Where(c => c.orthographic).ToArray();
+                    _camTs = _cams.Select(c => c.transform).ToArray();
+                    _camsAt = _frame;
+                    if (_cams.Length > 0) _aspect = _cams[0].aspect;
+                }
+                var cams = _cams;
                 if (cams.Length == 0) return;
                 if (_zoomNow < 0) _zoomNow = cams[0].orthographicSize;
-                if (!_camBefore.HasValue) _camBefore = cams[0].transform.position;
+                if (!_camBefore.HasValue) _camBefore = PositionOf(_camTs[0]);
                 // A long frame (a map loading) must not throw the camera: it eases as if the frame were a short one.
                 float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
                 var pl = Player();
-                if (pl != null)
+                bool hasPlayer = Alive(pl);
+                if (hasPlayer)
                 {
-                    var pos = (Vector2)pl.position;
+                    var pos = Vec.Xy(PositionOf(pl));
                     // Right after a map change the player's object still stands where it stood on the map it left,
                     // one whole map away from where it is now: the camera keeps the point it had until the
                     // client has put the object on the new map.
-                    bool stale = _frame < _hopHoldUntil && (pos - _lastPlayer).magnitude > 400f;
-                    if (stale) CameraHolds++;
+                    bool stale = _frame < _hopHoldUntil && Vec.Sq(pos, _lastPlayer) > 400f * 400f;
+                    // The player walks on meanwhile: the camera goes on at the pace it had (for half a second at most)
+                    // instead of stopping for a quarter of a second and then catching up in a lurch.
+                    if (stale) { CameraHolds++; if (_frame < _holdGlideUntil) _lastPlayer = Vec.Add(_lastPlayer, Vec.Mul(_heading, dt)); }
                     else
                     {
-                        var v = (pos - _lastPlayer) / dt;
-                        if (v.magnitude < 3000f) _heading = Vector2.Lerp(_heading, v, 1 - Mathf.Exp(-2f * dt));
+                        var v = Vec.Mul(Vec.Sub(pos, _lastPlayer), 1f / dt);
+                        if (Vec.Sq(v) < 3000f * 3000f) _heading = Vec.Lerp(_heading, v, 1 - Mathf.Exp(-2f * dt));
                         _lastPlayer = pos;
                         _hopHoldUntil = 0;
+                        _holdGlideUntil = _frame + 30;
                     }
                 }
                 float k = 1 - Mathf.Exp(-6f * dt);
-                var cpos = cams[0].transform.position;
-                _aspect = cams[0].aspect;
+                var cpos = _camOwned ? new Vector3(_camAt.x, _camAt.y, PositionOf(_camTs[0]).z) : PositionOf(_camTs[0]);
                 if (_trace && _frame <= _camTraceUntil)
                     TraceMain($"camera late: at {V(cpos)} size {cams[0].orthographicSize:0} player {(pl == null ? "none" : V(pl.position))} last {_lastPlayer} hold {_frame < _hopHoldUntil} lookAt {_lookAt.HasValue}");
                 var target = _lookAt.HasValue ? new Vector3(_lookAt.Value.x, _lookAt.Value.y, cpos.z)      // console "look": a fixed point
-                           : pl != null ? new Vector3(_lastPlayer.x, _lastPlayer.y, cpos.z) : cpos;
-                var next = Vector3.Lerp(cpos, target, k);
-                float limit = ZoomLimit(next, cams[0].aspect);
-                float want = Math.Min(_zoom, limit);
-                // The zoom gives way to an undrawn map gently, and comes back more gently still: a view that
-                // pumps at every map change is worse than a dark corner for a moment.
-                _zoomNow = _zoomNow <= 0 ? want : Mathf.Lerp(_zoomNow, want, 1 - Mathf.Exp((want < _zoomNow ? -3f : -1.5f) * dt));
+                           : hasPlayer ? new Vector3(_lastPlayer.x, _lastPlayer.y, cpos.z) : cpos;
+                var next = Vec.Lerp(cpos, target, k);
+                // The zoom is the player's: the wheel sets it and nothing else moves it. Giving way to maps not
+                // drawn yet made the camera rise and fall on its own as the neighbours loaded and dropped.
+                float want = _zoom;
+                _zoomNow = _zoomNow <= 0 ? want : Mathf.Lerp(_zoomNow, want, 1 - Mathf.Exp(-8f * dt));
                 HideTransition();
-                foreach (var cam in cams)
+                for (int i = 0; i < cams.Length; i++)
                 {
-                    cam.transform.position = new Vector3(next.x, next.y, cam.transform.position.z);
-                    cam.orthographicSize = _zoomNow;
+                    var ct = _camTs[i];
+                    ct.position = new Vector3(next.x, next.y, PositionOf(ct).z);
+                    cams[i].orthographicSize = _zoomNow;
                 }
                 _camAt = next;
+                _camOwned = true;
             }
             catch (Exception ex) { if (_frame % 300 == 0) MelonLogger.Warning("[OpenWorld] camera " + ex.Message); }
         }
 
         // The map change fades to black over a snapshot of the old map (MapTransition): the world is continuous here.
         private static Renderer[] _transition;
+        private static Camera[] _cams;
+        private static Transform[] _camTs;
+        private static int _camsAt;
         private static void HideTransition()
         {
-            if (_transition == null || _transition.Any(r => r == null))
+            if (_transition == null || _transition.Any(r => !Alive(r)))
             {
                 if (_frame % 60 != 0) return;
                 var go = GameObject.Find("TransitionContainer(Clone)");
@@ -395,32 +510,7 @@ namespace JondoOpenWorld
                 _transition = go.GetComponentsInChildren<Renderer>(true).ToArray();
             }
             foreach (var r in _transition)
-                if (r.enabled) r.enabled = false;
-        }
-
-        /// <summary>The largest ortho size whose view covers only drawn maps (or cells where no map exists).</summary>
-        private static float ZoomLimit(Vector3 c, float aspect)
-        {
-            var covered = new HashSet<(int, int)>(Empty) { (0, 0) };
-            foreach (var (mapId, r) in ByMap)
-                if (r != null && Placed.Contains(r.Pointer)) covered.Add(CellOf(Wanted[mapId]));
-            bool Fits(float h)
-            {
-                var a = CellAt(c.x - h * aspect, c.y - h);
-                var b = CellAt(c.x + h * aspect, c.y + h);
-                for (int x = a.x; x <= b.x; x++)
-                    for (int y = a.y; y <= b.y; y++)
-                        if (!covered.Contains((x, y))) return false;
-                return true;
-            }
-            float lo = MinZoom, hi = MaxZoom;
-            if (!Fits(lo)) return lo;
-            for (int i = 0; i < 12; i++)
-            {
-                float mid = (lo + hi) / 2;
-                if (Fits(mid)) lo = mid; else hi = mid;
-            }
-            return lo;
+                if (EnabledOf(r)) r.enabled = false;
         }
     }
 }

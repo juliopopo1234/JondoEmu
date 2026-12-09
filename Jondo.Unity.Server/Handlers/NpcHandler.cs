@@ -1410,6 +1410,18 @@ namespace Jondo.Unity.Server.Handlers
 
             // A reply that starts a fight (content/fights/npc_fights.json): the tutorial's chafers.
             long talkedOn = SessionContext.State.OpenDialogueMapId != 0 ? SessionContext.State.OpenDialogueMapId : SessionContext.State.MapId;
+            // The repeatable gathering sites use the same actual dialogue reply for both outcomes.
+            var site = NpcHarvests.At(talkedOn, SessionContext.State.OpenDialogueNpcId);
+            if (site != null && site.Reply == reply)
+            {
+                var choice = NpcDialogues.For(site.Npc, talkedOn)
+                    ?.Line(SessionContext.State.OpenDialogueMessage)?.Choice(reply, SeLeOfrece);
+                bool offered = choice != null && SeLeOfrece(choice) &&
+                    SessionContext.State.LastNpcReplies.Contains(reply) && NpcHarvests.Eligible(session,site);
+                await CloseAsync(session);
+                if (offered) await NpcHarvests.CollectAsync(session,site);
+                return;
+            }
             var npcFight = NpcFights.For(SessionContext.State.OpenDialogueNpcId, talkedOn, reply);
             // The same reply offered as a step further for one character and a fight for another --
             // the guardian of the bridge of death's right and wrong answers --: the one offered here
@@ -1635,6 +1647,11 @@ namespace Jondo.Unity.Server.Handlers
                 await CloseAsync(stream);
                 return;
             }
+
+            // Crocuzko's native sacrificial dance charges energy only after this
+            // exact reply has been selected and accepted by the dialogue tree.
+            if (elegidaAhora != null && !await CrocuzkoSacrifice.PayForAnswerAsync(session, elegidaAhora))
+                return;
 
             // A reply that hands over one of several quests draws it now, among those this character
             // may take, and goes on as if it named that one: Darwin Chester's random hunt.

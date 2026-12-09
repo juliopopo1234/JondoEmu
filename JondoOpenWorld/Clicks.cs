@@ -39,7 +39,10 @@ namespace JondoOpenWorld
         }
 
         public static bool BordersOff(Il2CppCore.Features.Roleplay.World.Frustum.FrustumShape __instance)
-            => _mode == 0 || _indoor || SideOpen(__instance);
+            {
+                PatchCalls["BordersOff"] = PatchCalls.TryGetValue("BordersOff", out var pc__) ? pc__ + 1 : 1;
+                return _mode == 0 || _indoor || SideOpen(__instance);
+            }
 
         /// <summary>
         /// A border side whose neighbour the mod does not draw (none outdoors, not loaded yet, or a map that is not
@@ -65,7 +68,8 @@ namespace JondoOpenWorld
         internal static void ClickTick(Il2CppCore.Rendering.MapRenderer main)
         {
             var mouse = UnityEngine.InputSystem.Mouse.current;
-            if (mouse != null && mouse.leftButton.wasReleasedThisFrame)
+            HoverTick(mouse);
+            if (!ReferenceEquals(mouse, null) && mouse.leftButton.wasReleasedThisFrame)
             {
                 var cam = Camera.allCameras.FirstOrDefault(c => c.orthographic);
                 if (cam != null)
@@ -107,6 +111,62 @@ namespace JondoOpenWorld
             else Hop(main);
         }
 
+        // The pointer over a drawn neighbour shows the hand the client shows over the cells of the current map (CursorType.Link):
+        // the client sets its own only inside its grid, so the neighbours kept the plain arrow and looked dead.
+        private static bool _hoverCursor;
+
+        private static Vector2 _hoverAt, _hoverCam;
+        private static int _hoverUntil;
+
+        private static void HoverTick(UnityEngine.InputSystem.Mouse mouse)
+        {
+            if (ReferenceEquals(mouse, null) || _frame % 3 != 0) return;
+            bool want = false;
+            try
+            {
+                var sp = mouse.position.ReadValue();
+                // The pointer and the camera stood still: the answer has not changed (the lookups below walk
+                // every drawn neighbour's actors and maps).
+                if (sp.x == _hoverAt.x && sp.y == _hoverAt.y && _camAt.x == _hoverCam.x && _camAt.y == _hoverCam.y && _frame < _hoverUntil) return;
+                _hoverAt = sp; _hoverCam = _camAt; _hoverUntil = _frame + 30;
+                var cam = Camera.allCameras.FirstOrDefault(c => c.orthographic);
+                if (cam != null && !_indoor)
+                {
+                    var w = cam.ScreenToWorldPoint(new Vector3(sp.x, sp.y, 0));
+                    w.z = 0;
+                    want = Il2Cpp.oh.oxa(w) < 0 && (AliasAt(w).HasValue || DrawnAt(w));
+                }
+            }
+            catch { want = false; }
+            SetHoverCursor(want);
+        }
+
+        internal static void SetHoverCursor(bool on)
+        {
+            if (on == _hoverCursor) return;
+            _hoverCursor = on;
+            try
+            {
+                if (on) Il2CppCore.UILogic.DofusCursor.SetCursor(Il2CppCore.UILogic.CursorLayerEnum.Frustum,
+                            Il2CppCore.UILogic.CursorType.Link, Il2CppCore.UILogic.CursorStateEnum.None, null);
+                else Il2CppCore.UILogic.DofusCursor.RemoveCursor(Il2CppCore.UILogic.CursorLayerEnum.Frustum, null);
+            }
+            catch (Exception ex) { MelonLogger.Warning("[OpenWorld] cursor: " + ex.Message); }
+        }
+
+        /// <summary>The cursor layers the client holds now, top first: console "cursor".</summary>
+        internal static string CursorState()
+        {
+            try
+            {
+                var layers = Il2CppCore.UILogic.DofusCursor.GetActiveLayers();
+                var parts = new System.Collections.Generic.List<string>();
+                foreach (var kv in layers) { var c = kv.Value?.GetCursor(); parts.Add($"{kv.Key}:{(c == null ? "-" : c.cursorType + "/" + c.cursorState)}"); }
+                return $"hover {_hoverCursor}; layers {string.Join(" ", parts)}";
+            }
+            catch (Exception ex) { return "cursor: " + ex.Message; }
+        }
+
         /// <summary>
         /// A hop that will not end is forgotten: the client went to some other map, or the character stands still
         /// short of the next map (the walk to the border was refused or cut). The goal would otherwise act at some
@@ -116,10 +176,10 @@ namespace JondoOpenWorld
         {
             bool elsewhere = main.dfkf != _hopFrom;
             var pl = Player();
-            if (!elsewhere && pl != null)
+            if (!elsewhere && Alive(pl))
             {
-                var at = new Vector2(pl.position.x, pl.position.y);
-                if ((at - _hopAt).sqrMagnitude > 0.01f) { _hopAt = at; _hopStillSince = Time.unscaledTime; }
+                var at = Vec.Xy(PositionOf(pl));
+                if (Vec.Sq(at, _hopAt) > 0.01f) { _hopAt = at; _hopStillSince = Time.unscaledTime; }
                 if (Time.unscaledTime < _hopStillSince + 6f) return;
             }
             else if (!elsewhere) return;
@@ -179,7 +239,7 @@ namespace JondoOpenWorld
                     var n = (c.x + dx, c.y + dy);
                     if (first.ContainsKey(n) || !at.TryGetValue(n, out var there)) continue;
                     long id = NeighbourOf(at[c].dfkf, dir, (dir == 0 ? data.rightNeighbourId : dir == 4 ? data.leftNeighbourId : dir == 6 ? data.topNeighbourId : data.bottomNeighbourId));
-                    if (id <= 0 || there.dfkf != id || BorderCell(at[c], dir, Vector2.zero) < 0) continue;
+                    if (id <= 0 || there.dfkf != id || BorderCell(at[c], dir, default(Vector2)) < 0) continue;
                     first[n] = c == (0, 0) ? (dir, id) : first[c];
                     queue.Enqueue(n);
                 }
@@ -212,7 +272,7 @@ namespace JondoOpenWorld
                 };
                 if (!edge) continue;
                 var c = new Vector2(-580.5f + col * 86f + (row % 2) * 43f, 483.75f - row * 21.5f);
-                float dist = (c - goal).sqrMagnitude;
+                float dist = Vec.Sq(c, goal);
                 if (dist < bestD) { bestD = dist; best = i; }
             }
             return best;

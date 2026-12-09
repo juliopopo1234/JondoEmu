@@ -40,12 +40,12 @@ namespace JondoOpenWorld
         private static List<(int x, int y)> NeededCells(float margin)
         {
             var set = new HashSet<(int, int)>(CellsIn(_lastPlayer, _zoom, margin));
-            if (_loadAhead && _heading.magnitude > 40f)
-                foreach (var c in CellsIn(_lastPlayer + _heading * _aheadSeconds, _zoom, margin)) set.Add(c);
+            if (_loadAhead && Vec.Sq(_heading) > 40f * 40f)
+                foreach (var c in CellsIn(Vec.Add(_lastPlayer, Vec.Mul(_heading, _aheadSeconds)), _zoom, margin)) set.Add(c);
             if (_goal.HasValue) set.Add(CellAt(_goal.Value.x, _goal.Value.y));
             set.Remove((0, 0));
             var p = _lastPlayer;
-            return set.OrderBy(c => (new Vector2(c.Item1 * MapW, c.Item2 * MapH) - p).sqrMagnitude).Take(_mostMaps).ToList();
+            return set.OrderBy(c => Vec.Sq(new Vector2(c.Item1 * MapW, c.Item2 * MapH), p)).Take(_mostMaps).ToList();
         }
 
         /// <summary>Drawn or awaited maps out of sight for a while are dropped.</summary>
@@ -77,13 +77,22 @@ namespace JondoOpenWorld
         {
             var near = new HashSet<(int, int)>(CellsIn(_camAt, _zoomNow, _actorMargin));
             var wide = new HashSet<(int, int)>(CellsIn(_camAt, _zoomNow, _actorKeep));
+            // One map asked at a time, the nearest first: the game builds every actor of an answer in one frame,
+            // and all the neighbours' answers together stopped it for a quarter of a second after each map change.
+            long next = 0; float nearest = float.MaxValue;
             foreach (var (mapId, r) in ByMap.ToList())
             {
                 if (r == null || !Placed.Contains(r.Pointer) || mapId == main.dfkf || mapId == _handoffId || !Wanted.TryGetValue(mapId, out var off)) continue;
                 var cell = CellOf(off);
-                if (near.Contains(cell)) { if (Viewed.Add(mapId)) Ask(main, mapId); }
+                if (near.Contains(cell))
+                {
+                    if (Viewed.Contains(mapId)) continue;
+                    float d = Vec.Sq(new Vector2(cell.Item1 * MapW, cell.Item2 * MapH), new Vector2(_camAt.x, _camAt.y));
+                    if (d < nearest) { nearest = d; next = mapId; }
+                }
                 else if (!wide.Contains(cell) && Viewed.Contains(mapId)) { EndView(mapId); ViewsEnded++; }
             }
+            if (next != 0 && Viewed.Add(next)) Ask(main, next);
         }
 
         /// <summary>Console "view [0|1] [loadMargin keepMargin actorMargin actorKeep dropAfter mostMaps]".</summary>
@@ -98,6 +107,8 @@ namespace JondoOpenWorld
             if (a.Length > 6) _dropAfter = int.Parse(a[6]);
             if (a.Length > 7) _mostMaps = int.Parse(a[7]);
             var placed = ByMap.Count(kv => kv.Value != null && Placed.Contains(kv.Value.Pointer));
+            var mainNow = Main();
+            if (mainNow != null) sb.AppendLine($"centre {mainNow.dfkf} instance {IsInstanceMap(mainNow.dfkf)} (centres drawn alone {InstanceCentres})");
             sb.AppendLine($"by view {_byView}; zoom chosen {_zoom:0} now {_zoomNow:0} aspect {_aspect:0.00}; needed cells {NeededCells(_loadMargin).Count}; " +
                           $"wanted {Wanted.Count} drawn {placed} pending {Pending.Count}; actors asked for {Viewed.Count} maps; " +
                           $"dropped by view {DroppedByView}, views ended {ViewsEnded}, asks {ActorAsks}; margins load {_loadMargin} keep {_keepMargin} " +

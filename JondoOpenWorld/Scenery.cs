@@ -36,11 +36,24 @@ namespace JondoOpenWorld
         private static readonly Dictionary<IntPtr, GameObject> ObjectsHidden = new Dictionary<IntPtr, GameObject>();
 
         /// <summary>Pivots and depth for every drawn map; cheap, run whenever a map is placed or moved.</summary>
+        // After a step every drawn map moved and had its wind points set anew in that frame (some 14 ms): the
+        // maps next to the centre are done at once, the farther ones (off screen) a couple of milliseconds a frame.
+        private static bool _sceneryPending;
         internal static void Scenery(MapRenderer main)
         {
             try
             {
-                foreach (var (mapId, r) in ByMap) SceneryOf(mapId, r);
+                _sceneryPending = false;
+                long t0 = Clock();
+                foreach (var (mapId, r) in ByMap)
+                {
+                    if (Wanted.TryGetValue(mapId, out var off))
+                    {
+                        var (cx, cy) = CellOf(off);
+                        if (Math.Max(Math.Abs(cx), Math.Abs(cy)) > 1 && MsSince(t0) > 2.0) { _sceneryPending = true; continue; }
+                    }
+                    SceneryOf(mapId, r);
+                }
                 if (main != null && main.dfkh != null) SetDepth(main, 0, _depthByRow);
             }
             catch (Exception ex) { MelonLogger.Warning("[OpenWorld] scenery " + ex.Message); }
@@ -51,31 +64,85 @@ namespace JondoOpenWorld
         {
             if (r == null || r.dfkh == null || !Placed.Contains(r.Pointer)) return;
             var off = Wanted[mapId];
-            ShiftPivots(r, _fixPivots ? off : Vector3.zero);
+            // Walking every renderer and material of every drawn map at each new neighbour cost tens of
+            // milliseconds a time: a map is prepared again only when where it stands or the settings changed.
+            var done = (off, _fixPivots, _depthByRow, _orderNeighbours, _orderNeighbours && Orders.ContainsKey(mapId));
+            if (SceneryDone.TryGetValue(r.Pointer, out var last) && last == done) return;
+            SceneryDone[r.Pointer] = done;
+            long t = Clock();
+            ShiftPivots(r, _fixPivots ? off : default(Vector3));
+            Spend("scenery.pivots", t); t = Clock();
             SetDepth(r, _depthByRow ? CellOf(off).y : 0, _depthByRow);
+            Spend("scenery.depth", t); t = Clock();
             if (_depthByRow) OrderPieces(mapId, r);
+            Spend("scenery.order", t);
+        }
+
+        // Per material, what it carries: the pivot properties it has (by id) and its bend arrays with a buffer of the
+        // game's kept for each, so a map change asks nothing by name and makes no array (Scenery cost 6-8 ms a hop).
+        private sealed class WindProps
+        {
+            public string Props;                                   // the _pivotProps they were looked up for
+            public int[] PivotIds; public int[] PivotSlots;        // present properties, and their index in _pivotProps
+            public int[] BendIds; public Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Vector4>[] BendBufs;
+        }
+        private static readonly Dictionary<IntPtr, WindProps> WindByMaterial = new Dictionary<IntPtr, WindProps>();
+        private static string _pivotKey;
+
+        private static WindProps WindOf(Material m)
+        {
+            _pivotKey ??= string.Join(",", _pivotProps);
+            if (WindByMaterial.TryGetValue(m.Pointer, out var w) && w.Props == _pivotKey) return w;
+            if (WindByMaterial.Count > 8192) WindByMaterial.Clear();
+            w = new WindProps { Props = _pivotKey };
+            var ids = new List<int>(); var slots = new List<int>();
+            for (int i = 0; i < _pivotProps.Length; i++)
+                if (m.HasProperty(_pivotProps[i])) { ids.Add(Shader.PropertyToID(_pivotProps[i])); slots.Add(i); }
+            w.PivotIds = ids.ToArray(); w.PivotSlots = slots.ToArray();
+            w.BendIds = new int[BendPoints.Length];
+            w.BendBufs = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Vector4>[BendPoints.Length];
+            for (int i = 0; i < BendPoints.Length; i++) w.BendIds[i] = Shader.PropertyToID(BendPoints[i]);
+            return WindByMaterial[m.Pointer] = w;
+        }
+
+        // The materials under a map's root, listed once: the mod bumps _matVersion whenever it gives a renderer
+        // other materials; a root made anew has another address and instance id.
+        internal static int _matVersion;
+        private static readonly Dictionary<IntPtr, (int id, int version, List<Material> mats)> MapMaterials = new Dictionary<IntPtr, (int, int, List<Material>)>();
+        private static List<Material> MaterialsOf(GameObject root)
+        {
+            int id = root.GetInstanceID() * 397 ^ root.transform.childCount;     // a layer the client adds later
+            if (MapMaterials.TryGetValue(root.Pointer, out var c) && c.id == id && c.version == _matVersion) return c.mats;
+            if (MapMaterials.Count > 256) MapMaterials.Clear();
+            var list = new List<Material>();
+            var seen = new HashSet<IntPtr>();
+            foreach (var rend in root.GetComponentsInChildren<MeshRenderer>(true))
+                foreach (var m in rend.sharedMaterials)
+                    if (m != null && seen.Add(m.Pointer)) list.Add(m);
+            MapMaterials[root.Pointer] = (id, _matVersion, list);
+            return list;
         }
 
         private static void ShiftPivots(MapRenderer r, Vector3 off)
         {
             var add = new Vector4(off.x, off.y, 0, 0);
-            foreach (var rend in r.dfkh.GetComponentsInChildren<MeshRenderer>(true))
-                foreach (var m in rend.sharedMaterials)
+            foreach (var m in MaterialsOf(r.dfkh))
                 {
-                    if (m == null) continue;
+                    if (!Alive(m)) { MapMaterials.Remove(r.dfkh.Pointer); continue; }
+                    var w = WindOf(m);
                     if (!PivotOriginal.TryGetValue(m.Pointer, out var o))
                     {
                         o = (m, _pivotProps.Select(p => m.HasProperty(p) ? m.GetVector(p) : Vector4.zero).ToArray());
                         PivotOriginal[m.Pointer] = o;
                     }
-                    for (int i = 0; i < _pivotProps.Length; i++)
-                        if (m.HasProperty(_pivotProps[i])) m.SetVector(_pivotProps[i], o.original[i] + add);
-                    ShiftBends(m, add);
+                    for (int i = 0; i < w.PivotIds.Length; i++)
+                        if (w.PivotSlots[i] < o.original.Length) m.SetVector(w.PivotIds[i], o.original[w.PivotSlots[i]] + add);
+                    ShiftBends(m, add, w);
                 }
         }
 
         /// <summary>The wind's bend points of one material, moved with its map (the originals are kept).</summary>
-        private static void ShiftBends(Material m, Vector4 add)
+        private static unsafe void ShiftBends(Material m, Vector4 add, WindProps w)
         {
             if (!BendOriginal.TryGetValue(m.Pointer, out var o))
             {
@@ -96,9 +163,12 @@ namespace JondoOpenWorld
             {
                 var src = o.original[i];
                 if (src == null) continue;
-                var moved = new Vector4[src.Length];
-                for (int k = 0; k < src.Length; k++) moved[k] = src[k] + add;
-                m.SetVectorArray(BendPoints[i], moved);
+                var buf = w.BendBufs[i];
+                int n = src.Length;
+                if (buf == null || buf.Length != n) w.BendBufs[i] = buf = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Vector4>(n);
+                var dst = (Vector4*)DataOf(buf);
+                for (int k = 0; k < n; k++) dst[k] = src[k] + add;
+                m.SetVectorArray(w.BendIds[i], buf);
                 BendShifted++;
             }
         }
@@ -138,8 +208,12 @@ namespace JondoOpenWorld
             }
         }
 
+        private static readonly Dictionary<IntPtr, (Vector3 off, bool pivots, bool depth, bool order, bool ordered)> SceneryDone =
+            new Dictionary<IntPtr, (Vector3, bool, bool, bool, bool)>();
+
         private static void RestoreScenery()
         {
+            SceneryDone.Clear();
             foreach (var rend in OrderTouched.Values)
                 if (rend != null) rend.sortingOrder = 0;
             OrderTouched.Clear();
@@ -161,7 +235,7 @@ namespace JondoOpenWorld
         /// The same ownership rule as the merged meshes, for a map's separate objects (animated elements,
         /// interactives): one standing outside its own map's grid, over another drawn map, is a margin copy.
         /// </summary>
-        private static int CullObjects(List<(MapRenderer r, Vector3 origin, bool centre)> maps, List<Rect> rects)
+        private static int CullObjects(List<(MapRenderer r, Vector3 origin, bool centre)> maps, List<Box> rects)
         {
             int hidden = 0;
             for (int i = 0; i < maps.Count; i++)
@@ -198,12 +272,16 @@ namespace JondoOpenWorld
                     case "pivots": _fixPivots = on; break;
                     case "depth": _depthByRow = on; break;
                     case "bake": _bake = on; break;
+                    case "trim": _trimGround = on; Uncull(); _culledSignature = int.MinValue; break;
+                    case "feather": _featherBackdrops = on; Uncull(); _culledSignature = int.MinValue; break;
+                    case "band": _featherBand = float.Parse(a[i + 1]); Uncull(); _culledSignature = int.MinValue; break;
+                    case "stencil": _stencilClip = on; if (!on) StencilOff(); Uncull(); _culledSignature = int.MinValue; break;
                     case "anim": _showAnimated = on; break;
                     case "inter": _showInteractives = on; break;
                     case "part": _showParticles = on; break;
                     case "props":
                         RestoreScenery();
-                        _pivotProps = a[i + 1].Split(',');
+                        _pivotProps = a[i + 1].Split(','); _pivotKey = null;
                         break;
                 }
             }
@@ -368,6 +446,51 @@ namespace JondoOpenWorld
                 string k = a[3].Substring(3);
                 if (a[3][2] == '+') m.EnableKeyword(k); else m.DisableKeyword(k);
             }
+            MaterialProps(m, sb);
+        }
+
+        /// <summary>matidx &lt;renderer name&gt; &lt;index&gt;: every set property of one material of the current map.</summary>
+        internal static void MatIndex(string[] a, StringBuilder sb)
+        {
+            foreach (var rend in Main().dfkh.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                if (rend.gameObject.name != a[1]) continue;
+                var mats = rend.sharedMaterials;
+                int i = int.Parse(a[2]);
+                if (i < mats.Length && mats[i] != null) { sb.AppendLine($"{a[1]}#{i} queue {mats[i].renderQueue}"); MaterialProps(mats[i], sb); }
+            }
+        }
+
+        /// <summary>texavg &lt;renderer name&gt;: the mean colour of each material's main texture of the current map.</summary>
+        internal static void TextureMeans(string[] a, StringBuilder sb)
+        {
+            var rt = RenderTexture.GetTemporary(8, 8, 0, RenderTextureFormat.ARGB32);
+            var read = new Texture2D(8, 8, TextureFormat.RGBA32, false);
+            var was = RenderTexture.active;
+            try
+            {
+                foreach (var rend in Main().dfkh.GetComponentsInChildren<MeshRenderer>(true))
+                {
+                    if (rend.gameObject.name != a[1]) continue;
+                    var mats = rend.sharedMaterials;
+                    for (int i = 0; i < mats.Length; i++)
+                    {
+                        var tex = mats[i] != null ? mats[i].mainTexture : null;
+                        if (tex == null) continue;
+                        Graphics.Blit(tex, rt);
+                        RenderTexture.active = rt;
+                        read.ReadPixels(new Rect(0, 0, 8, 8), 0, 0);
+                        float r = 0, g = 0, b = 0, al = 0;
+                        foreach (var c in (Color[])read.GetPixels()) { r += c.r; g += c.g; b += c.b; al += c.a; }
+                        sb.AppendLine($"#{i} {tex.name} {tex.width}x{tex.height} id {tex.GetInstanceID()} mean ({r / 64 * 255:0},{g / 64 * 255:0},{b / 64 * 255:0},{al / 64 * 255:0})");
+                    }
+                }
+            }
+            finally { RenderTexture.active = was; RenderTexture.ReleaseTemporary(rt); UnityEngine.Object.Destroy(read); }
+        }
+
+        private static void MaterialProps(Material m, StringBuilder sb)
+        {
             try { sb.AppendLine("keywords: " + string.Join(" ", (string[])m.shaderKeywords)); } catch (Exception ex) { sb.AppendLine("keywords: " + ex.Message); }
             var sh = m.shader;
             for (int i = 0; i < sh.GetPropertyCount(); i++)
@@ -377,7 +500,7 @@ namespace JondoOpenWorld
                 if (t == UnityEngine.Rendering.ShaderPropertyType.Texture)
                 {
                     var tex = m.GetTexture(n);
-                    if (tex != null) sb.Append($"{n}=<{tex.name} {tex.width}x{tex.height}> ");
+                    if (tex != null) sb.Append($"{n}=<{tex.name} {tex.width}x{tex.height} #{tex.GetInstanceID()}> ");
                 }
                 else if (t == UnityEngine.Rendering.ShaderPropertyType.Vector || t == UnityEngine.Rendering.ShaderPropertyType.Color)
                 {

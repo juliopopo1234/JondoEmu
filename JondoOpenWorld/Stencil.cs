@@ -1,0 +1,417 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Il2CppCore.Rendering;
+
+namespace JondoOpenWorld
+{
+    /// <summary>
+    /// Every map's ground clipped to its own rectangle, to the pixel. A map's ground runs past its edge (a margin the
+    /// client never shows) and the next map's does too. Hidden or kept piece by piece, those margins left a row of
+    /// tile points along each edge, with bare earth or a dark outline between them (Amakna, the Astrub fields), and
+    /// the map drawn last laid its margin over the next map (a sheet of water, a black base, a floor over lava).
+    /// The game's shader has a stencil test: an invisible quad per map writes the map's number over its rectangle
+    /// (and over the squares around it where no map is drawn, where its margin still shows) before any ground is
+    /// drawn, and each map's ground materials draw only where the number is theirs. A material two maps share, or
+    /// that decor draws with too, is left unclipped. Backdrops that differ from map to map fade into each other
+    /// outside the clip (Backdrop.cs).
+    /// </summary>
+    public partial class OpenWorldMod
+    {
+        internal static bool _stencilClip = true;
+        internal static float _stencilOverlayAlpha = 0.5f;
+        private sealed class StencilWriter { public GameObject Go, CornerGo, FeatherGo; public Mesh Mesh, CornerMesh, FeatherMesh; public Material Mat, FeatherMat; public int Ref; public long Shape; }
+        // Two maps' ground meet in a straight line, and two maps of different areas are painted in different tones
+        // (the Cania fields beside the Bonta shores): the line showed. Each map's ground runs some way past its edge,
+        // so across a band on each shared edge the stencil gets the other map's number on a share of the pixels, by
+        // an ordered dither: half of them at the edge, none at the band's inner side. One ground turns into the
+        // other over the band instead of at a line. Off: past an edge a map's ground ends in tile points, and the
+        // dither showed black holes between them (top and bottom edges) and streaks (console "stencil feather 64").
+        internal static bool _stencilFeather;
+        internal static float _featherWidth = 64f;     // from the edge into each map; the grounds run ~100 past it
+        private const float DitherTexel = 2f;          // world units per dither texel: about a pixel at the open zoom
+        private static Texture2D _ditherTex;
+        private const float StencilMargin = 1300f;     // past the drawn maps: as far as any backdrop reaches
+        private static readonly Dictionary<long, StencilWriter> StencilWriters = new Dictionary<long, StencilWriter>();
+        private static readonly Dictionary<long, int> StencilRefOf = new Dictionary<long, int>();
+        // The ground materials given a stencil test, with what they had before.
+        private static readonly Dictionary<IntPtr, (Material m, float refValue, float comp, float op, float zWrite, float zTest)> StencilTouched = new Dictionary<IntPtr, (Material, float, float, float, float, float)>();
+        private static GameObject _stencilRoot;
+        public static int StencilShared, StencilMaterials;
+        private static string _stencilNote = "";
+        private const int CompAlways = 8, CompEqual = 3, CompLess = 2, OpReplace = 2, OpKeep = 0;
+
+        private static int StencilRef(long mapId)
+        {
+            if (StencilRefOf.TryGetValue(mapId, out int r)) return r;
+            var used = new HashSet<int>(StencilRefOf.Values);
+            for (int k = 1; k < 255; k++)
+                if (!used.Contains(k)) { StencilRefOf[mapId] = k; return k; }
+            StencilRefOf.Clear();
+            return StencilRefOf[mapId] = 1;
+        }
+
+        private static void StencilSync(List<(MapRenderer r, Vector3 origin, bool centre)> maps, List<Box> rects, List<LayerPieces> layers)
+        {
+            if (!_stencilClip) { if (StencilWriters.Count > 0 || StencilTouched.Count > 0) StencilOff(); return; }
+            try
+            {
+                var ids = maps.Select(m => m.r.dfkf).ToList();
+                foreach (var gone in StencilRefOf.Keys.Where(id => !ids.Contains(id)).ToList()) StencilRefOf.Remove(gone);
+                // The ground's materials first: the quads go just before the earliest of their queues. A material
+                // that two maps share, or that anything but the ground draws with too (standing decor, the copies of
+                // tall pieces), is left unclipped: it would vanish from one map, or cut trees at the map's edge.
+                var given = new Dictionary<IntPtr, (Material m, int refId)>();
+                int firstQueue = int.MaxValue;
+                Shader shader = null; int layer = 0;
+                var unclipped = new HashSet<IntPtr>();
+                foreach (var l in layers)
+                {
+                    var rend = l.Mf.GetComponent<MeshRenderer>();
+                    if (rend == null) continue;
+                    if (!l.Background) { foreach (var m in WholeMaterials(rend)) if (m != null) unclipped.Add(m.Pointer); continue; }
+                    int refId = StencilRef(ids[l.Map]);
+                    layer = l.Mf.gameObject.layer;
+                    foreach (var m in WholeMaterials(rend))
+                    {
+                        if (m == null) continue;
+                        if (given.TryGetValue(m.Pointer, out var had)) { if (had.refId != refId) unclipped.Add(m.Pointer); continue; }
+                        given[m.Pointer] = (m, refId);
+                    }
+                }
+                foreach (var c in Crops) if (Alive(c.Rend)) { var m = c.Rend.sharedMaterial; if (m != null) unclipped.Add(m.Pointer); }
+                StencilShared = 0;
+                foreach (var (ptr, (m, refId)) in given)
+                {
+                    if (!m.HasProperty("_StencilRef")) continue;
+                    if (!StencilTouched.ContainsKey(ptr))
+                        StencilTouched[ptr] = (m, m.GetFloat("_StencilRef"), m.GetFloat("_StencilComp"), Prop(m, "_StencilOp"), Prop(m, "_ZWrite"), Prop(m, "_ZTestComp"));
+                    if (unclipped.Contains(ptr))
+                    {
+                        StencilShared++;
+                        var was = StencilTouched[ptr];
+                        m.SetFloat("_StencilRef", was.refValue);
+                        m.SetFloat("_StencilComp", was.comp);
+                        RestoreStencil(was);
+                        DrawOnceByDepth(m, was.comp);
+                        continue;
+                    }
+                    m.SetFloat("_StencilRef", refId);
+                    m.SetFloat("_StencilComp", CompEqual);
+                    // The water's tiles overlap, and the game draws each of its pixels once through the stencil (ref
+                    // 32, not equal, replace): with the map's number in its place every tile blended again over the
+                    // last and the sea came out in dark squares (Animatopia, the Otomai beaches). A stencil mark would
+                    // also hide the shore drawn over it (the shader has no read mask), so the depth does it: the
+                    // first tile writes it and the next ones at the same depth fail; the rest test less-or-equal.
+                    DrawOnceByDepth(m, StencilTouched[ptr].comp);
+                    shader ??= m.shader;
+                    firstQueue = Math.Min(firstQueue, m.renderQueue);
+                }
+                StencilMaterials = given.Count;
+                if (shader == null) return;
+                if (_stencilRoot == null) _stencilRoot = new GameObject("OpenWorld Stencil");
+                for (int i = 0; i < maps.Count; i++)
+                {
+                    long id = ids[i];
+                    int refId = StencilRef(id);
+                    if (!StencilWriters.TryGetValue(id, out var w) || !Alive(w.Go) || !Alive(w.CornerGo) || !Alive(w.FeatherGo))
+                    {
+                        if (w != null) DropWriter(w);
+                        w = new StencilWriter { Mat = new Material(shader) { name = "OpenWorld stencil" } };
+                        w.Mat.mainTexture = Texture2D.whiteTexture;
+                        w.Mat.SetFloat("_ColorMask", 0);
+                        w.Mat.SetFloat("_StencilComp", CompAlways);
+                        w.Mat.SetFloat("_StencilOp", OpReplace);
+                        // The corners first: where a corner and a side claim the same undrawn square, the side wins.
+                        (w.Go, w.Mesh) = WriterPart("OpenWorld stencil " + id, layer, short.MinValue + 1, w.Mat);
+                        (w.CornerGo, w.CornerMesh) = WriterPart("OpenWorld stencil corners " + id, layer, short.MinValue, w.Mat);
+                        w.FeatherMat = new Material(w.Mat) { name = "OpenWorld stencil feather" };
+                        w.FeatherMat.mainTexture = DitherTexture();
+                        if (w.FeatherMat.HasProperty("_AlphaClip")) w.FeatherMat.SetFloat("_AlphaClip", 0.5f);
+                        (w.FeatherGo, w.FeatherMesh) = WriterPart("OpenWorld stencil feather " + id, layer, short.MinValue + 2, w.FeatherMat);
+                        w.Ref = -1;
+                        StencilWriters[id] = w;
+                    }
+                    if (w.Ref != refId) { w.Mat.SetFloat("_StencilRef", refId); w.FeatherMat.SetFloat("_StencilRef", refId); w.Ref = refId; }
+                    if (firstQueue != int.MaxValue) w.Mat.renderQueue = w.FeatherMat.renderQueue = Math.Max(0, firstQueue - 1);
+                    // The map's own rectangle, and the strips past it where no map is drawn: there its margin (its own
+                    // picture of the next map) still shows, as it did before the clip.
+                    var r0 = rects[i];
+                    var sides = new List<Box> { r0 };
+                    var corners = new List<Box>();
+                    for (int dx = -1; dx <= 1; dx++)
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            var inner = new Box(r0.xMin + dx * MapW + 1f, r0.yMin + dy * MapH + 1f, r0.xMax + dx * MapW - 1f, r0.yMax + dy * MapH - 1f);
+                            if (rects.Any(o => o.Overlaps(inner))) continue;
+                            float x0 = dx < 0 ? r0.xMin - StencilMargin : dx > 0 ? r0.xMax : r0.xMin;
+                            float x1 = dx < 0 ? r0.xMin : dx > 0 ? r0.xMax + StencilMargin : r0.xMax;
+                            float y0 = dy < 0 ? r0.yMin - StencilMargin : dy > 0 ? r0.yMax : r0.yMin;
+                            float y1 = dy < 0 ? r0.yMin : dy > 0 ? r0.yMax + StencilMargin : r0.yMax;
+                            // The strip is longer than one square: past the empty one it ran into the next map's
+                            // rectangle, drawn at the same order, and half that map failed its number at random
+                            // (a black band when the map between was left). It stops at the next map.
+                            var strip = new Box(x0 + 1f, y0 + 1f, x1 - 1f, y1 - 1f);
+                            foreach (var o in rects)
+                            {
+                                if (!o.Overlaps(strip)) continue;
+                                if (dx < 0) x0 = Math.Max(x0, o.xMax); else if (dx > 0) x1 = Math.Min(x1, o.xMin);
+                                if (dy < 0) y0 = Math.Max(y0, o.yMax); else if (dy > 0) y1 = Math.Min(y1, o.yMin);
+                            }
+                            if (x1 - x0 < 1f || y1 - y0 < 1f) continue;
+                            (dx != 0 && dy != 0 ? corners : sides).Add(new Box(x0, y0, x1, y1));
+                        }
+                    var bands = _stencilFeather ? FeatherBands(i, rects) : new List<(Box box, int across, float edge)>();
+                    long shape = 17 + (long)_featherWidth;
+                    foreach (var q in sides.Concat(corners).Concat(bands.Select(b => b.box))) shape = unchecked(shape * 31 + (long)q.xMin * 7 + (long)q.yMin * 13 + (long)q.xMax * 17 + (long)q.yMax * 19);
+                    if (w.Shape != shape)
+                    {
+                        w.Shape = shape;
+                        foreach (var go in new[] { w.Go, w.CornerGo, w.FeatherGo }) go.transform.localPosition = Vector3.zero;
+                        FillQuads(w.Mesh, sides, maps[i].origin.z);
+                        FillQuads(w.CornerMesh, corners, maps[i].origin.z);
+                        FillBands(w.FeatherMesh, bands, maps[i].origin.z);
+                    }
+                }
+                foreach (var gone in StencilWriters.Keys.Where(id => !ids.Contains(id)).ToList())
+                {
+                    DropWriter(StencilWriters[gone]);
+                    StencilWriters.Remove(gone);
+                }
+                _stencilNote = $"{StencilWriters.Count} quads at queue {(firstQueue == int.MaxValue ? -1 : firstQueue - 1)}, {StencilMaterials} ground materials, {StencilShared} left unclipped (shared)";
+            }
+            catch (Exception ex) { _stencilNote = "failed: " + ex.Message; }
+        }
+
+        /// <summary>
+        /// The bands in which map i's number goes over its neighbours' ground: on each edge it shares with another
+        /// drawn map, a strip of the neighbour's side. "across" is the axis that crosses the edge (0 = x, 1 = y).
+        /// </summary>
+        private static List<(Box box, int across, float edge)> FeatherBands(int i, List<Box> rects)
+        {
+            var bands = new List<(Box, int, float)>();
+            var me = rects[i];
+            float h = _featherWidth;
+            for (int j = 0; j < rects.Count; j++)
+            {
+                if (j == i) continue;
+                var o = rects[j];
+                float y0 = Math.Max(me.yMin, o.yMin), y1 = Math.Min(me.yMax, o.yMax);
+                float x0 = Math.Max(me.xMin, o.xMin), x1 = Math.Min(me.xMax, o.xMax);
+                if (y1 - y0 > 1f)
+                {
+                    if (Math.Abs(o.xMin - me.xMax) < 2f) bands.Add((new Box(me.xMax, y0, me.xMax + h, y1), 0, me.xMax));
+                    else if (Math.Abs(o.xMax - me.xMin) < 2f) bands.Add((new Box(me.xMin - h, y0, me.xMin, y1), 0, me.xMin));
+                }
+                if (x1 - x0 > 1f)
+                {
+                    if (Math.Abs(o.yMin - me.yMax) < 2f) bands.Add((new Box(x0, me.yMax, x1, me.yMax + h), 1, me.yMax));
+                    else if (Math.Abs(o.yMax - me.yMin) < 2f) bands.Add((new Box(x0, me.yMin - h, x1, me.yMin), 1, me.yMin));
+                }
+            }
+            return bands;
+        }
+
+        /// <summary>The band quads: u runs from 0 at the edge to 1 at the band's inner side, v along the edge in world units.</summary>
+        private static void FillBands(Mesh mesh, List<(Box box, int across, float edge)> bands, float z)
+        {
+            var verts = new Vector3[bands.Count * 4];
+            var uv = new Vector2[verts.Length];
+            var colors = new Color[verts.Length];
+            var idx = new int[bands.Count * 6];
+            int[] t = { 0, 1, 2, 0, 2, 3 };
+            float along = DitherTexel * DitherRows;
+            for (int k = 0; k < bands.Count; k++)
+            {
+                var (q, across, edge) = bands[k];
+                var corners = new[] { new Vector2(q.xMin, q.yMin), new Vector2(q.xMax, q.yMin), new Vector2(q.xMax, q.yMax), new Vector2(q.xMin, q.yMax) };
+                for (int v = 0; v < 4; v++)
+                {
+                    var c = corners[v];
+                    float u = across == 0 ? Math.Abs(c.x - edge) / _featherWidth : Math.Abs(c.y - edge) / _featherWidth;
+                    float w = (across == 0 ? c.y : c.x) / along;
+                    verts[k * 4 + v] = new Vector3(c.x, c.y, z);
+                    uv[k * 4 + v] = new Vector2(u, w);
+                    colors[k * 4 + v] = Color.white;
+                }
+                for (int v = 0; v < 6; v++) idx[k * 6 + v] = k * 4 + t[v];
+            }
+            mesh.Clear();
+            mesh.vertices = verts; mesh.uv = uv; mesh.colors = colors;
+            try { mesh.SetIndices(idx, MeshTopology.Triangles, 0); }
+            catch (NotSupportedException) { mesh.SetTriangles(idx, 0); }
+            try { mesh.RecalculateBounds(); } catch { }
+        }
+
+        private const int DitherRows = 8;
+
+        /// <summary>
+        /// An ordered (Bayer 8x8) dither whose share of solid texels falls from one half at u = 0 to none at u = 1,
+        /// in texels of DitherTexel world units; the band is clipped where a texel is clear.
+        /// </summary>
+        private static Texture2D DitherTexture()
+        {
+            int cols = Math.Max(8, (int)Math.Round(_featherWidth / DitherTexel));
+            if (_ditherTex != null && Alive(_ditherTex) && _ditherTex.width == cols) return _ditherTex;
+            int[] bayer = { 0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+                            3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21 };
+            var tex = new Texture2D(cols, DitherRows, TextureFormat.RGBA32, false) { name = "OpenWorld feather dither", filterMode = FilterMode.Point };
+            tex.wrapModeU = TextureWrapMode.Clamp;
+            tex.wrapModeV = TextureWrapMode.Repeat;
+            var px = new Color32[cols * DitherRows];
+            for (int y = 0; y < DitherRows; y++)
+                for (int x = 0; x < cols; x++)
+                {
+                    float density = 0.5f * (1f - (x + 0.5f) / cols);
+                    float threshold = (bayer[(y % 8) * 8 + (x % 8)] + 0.5f) / 64f;
+                    px[y * cols + x] = threshold < density ? new Color32(255, 255, 255, 255) : new Color32(255, 255, 255, 0);
+                }
+            tex.SetPixels32(px);
+            tex.Apply(false, false);
+            _ditherTex = tex;
+            return tex;
+        }
+
+        /// <summary>The world moves by one map when the player steps onto the next: the stencil quads move with it
+        /// until the next cull fills them anew. Left where they were, the maps round the new centre failed their
+        /// own number and drew black for the 50 frames before that cull.</summary>
+        private static void ShiftStencil(Vector3 shift)
+        {
+            foreach (var w in StencilWriters.Values)
+                foreach (var go in new[] { w.Go, w.CornerGo, w.FeatherGo })
+                    if (Alive(go)) go.transform.position -= shift;
+        }
+
+        private static (GameObject, Mesh) WriterPart(string name, int layer, int order, Material mat)
+        {
+            var go = new GameObject(name) { layer = layer };
+            go.transform.SetParent(_stencilRoot.transform, false);
+            var mesh = new Mesh { name = "OpenWorld stencil" };
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.shadowCastingMode = ShadowCastingMode.Off;
+            mr.receiveShadows = false;
+            mr.sortingOrder = order;
+            mr.sharedMaterial = mat; _matVersion++;
+            return (go, mesh);
+        }
+
+        private static void FillQuads(Mesh mesh, List<Box> quads, float z)
+        {
+            var verts = new Vector3[quads.Count * 4];
+            var uv = new Vector2[verts.Length];
+            var colors = new Color[verts.Length];
+            var idx = new int[quads.Count * 6];
+            int[] t = { 0, 1, 2, 0, 2, 3 };
+            for (int k = 0; k < quads.Count; k++)
+            {
+                var q = quads[k];
+                verts[k * 4] = new Vector3(q.xMin, q.yMin, z); verts[k * 4 + 1] = new Vector3(q.xMax, q.yMin, z);
+                verts[k * 4 + 2] = new Vector3(q.xMax, q.yMax, z); verts[k * 4 + 3] = new Vector3(q.xMin, q.yMax, z);
+                uv[k * 4] = new Vector2(0, 0); uv[k * 4 + 1] = new Vector2(1, 0); uv[k * 4 + 2] = new Vector2(1, 1); uv[k * 4 + 3] = new Vector2(0, 1);
+                for (int v = 0; v < 4; v++) colors[k * 4 + v] = Color.white;
+                for (int v = 0; v < 6; v++) idx[k * 6 + v] = k * 4 + t[v];
+            }
+            mesh.Clear();
+            mesh.vertices = verts; mesh.uv = uv; mesh.colors = colors;
+            try { mesh.SetIndices(idx, MeshTopology.Triangles, 0); }
+            catch (NotSupportedException) { mesh.SetTriangles(idx, 0); }
+            try { mesh.RecalculateBounds(); } catch { }
+        }
+
+        private static void DropWriter(StencilWriter w)
+        {
+            foreach (var o in new UnityEngine.Object[] { w.Go, w.CornerGo, w.FeatherGo, w.Mesh, w.CornerMesh, w.FeatherMesh, w.Mat, w.FeatherMat })
+                if (Alive(o)) UnityEngine.Object.Destroy(o);
+        }
+
+        // Left to its own stencil, the water wrote its 32 over the clip's numbers and the shore drawn after it
+        // was cut to the water tiles' squares; clipped or not, it draws each pixel once by depth instead.
+        // The rest of the ground lies at other depths, some behind the water: it no longer tests the depth (it
+        // writes none, and nothing else of the ground does).
+        internal static bool _waterOnce = true;
+        private static void DrawOnceByDepth(Material m, float comp)
+        {
+            if (!_waterOnce) return;
+            if (comp == CompAlways) { if (m.HasProperty("_ZTestComp")) m.SetFloat("_ZTestComp", CompAlways); return; }
+            if (m.HasProperty("_StencilOp")) m.SetFloat("_StencilOp", OpKeep);
+            if (comp != CompEqual) m.SetFloat("_StencilComp", CompAlways);
+            if (m.HasProperty("_ZWrite")) m.SetFloat("_ZWrite", 1f);
+            if (m.HasProperty("_ZTestComp")) m.SetFloat("_ZTestComp", CompLess);
+        }
+
+        private static float Prop(Material m, string name) => m.HasProperty(name) ? m.GetFloat(name) : 0f;
+
+        // A material's stencil and depth state as the game gave it.
+        private static void RestoreStencil((Material m, float refValue, float comp, float op, float zWrite, float zTest) t, Material on = null)
+        {
+            var m = on ?? t.m;
+            m.SetFloat("_StencilRef", t.refValue); m.SetFloat("_StencilComp", t.comp);
+            if (m.HasProperty("_StencilOp")) m.SetFloat("_StencilOp", t.op);
+            if (m.HasProperty("_ZWrite")) m.SetFloat("_ZWrite", t.zWrite);
+            if (m.HasProperty("_ZTestComp")) m.SetFloat("_ZTestComp", t.zTest);
+        }
+
+        private static void StencilOff()
+        {
+            foreach (var (_, t) in StencilTouched)
+                if (Alive(t.m)) RestoreStencil(t);
+            StencilTouched.Clear();
+            foreach (var w in StencilWriters.Values) DropWriter(w);
+            StencilWriters.Clear();
+            StencilRefOf.Clear();
+            _stencilNote = "off";
+        }
+
+        /// <summary>Console "stencil [0|1]": the ground clipped to each map's rectangle.</summary>
+        internal static void StencilCommand(string[] a, System.Text.StringBuilder sb)
+        {
+            if (a.Length > 2 && a[1] == "water")
+            {
+                // "stencil water 0|1": the water drawn once per pixel by depth under the clip.
+                _waterOnce = a[2] == "1"; StencilOff(); _culledSignature = int.MinValue;
+                sb.AppendLine($"water once {_waterOnce}");
+                return;
+            }
+            if (a.Length > 1 && a[1] == "dump")
+            {
+                // "stencil dump": the ground materials the clip touched, with the stencil state they came with.
+                var props = new[] { "_StencilOp", "_ZWrite", "_ZTestComp" };
+                foreach (var t in StencilTouched.Values)
+                {
+                    if (!Alive(t.m)) continue;
+                    var extra = string.Join(" ", props.Where(n => t.m.HasProperty(n)).Select(n => $"{n.Substring(1)} {t.m.GetFloat(n):0}"));
+                    sb.AppendLine($"{t.m.name} q {t.m.renderQueue} ref {t.refValue:0} comp {t.comp:0} now {t.m.GetFloat("_StencilRef"):0}/{t.m.GetFloat("_StencilComp"):0} {extra} kw {string.Join(",", t.m.shaderKeywords)}");
+                }
+                // The depth of each ground submesh, water or not.
+                foreach (var mr in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
+                {
+                    var mf = mr.GetComponent<MeshFilter>(); var mesh = mf != null ? mf.sharedMesh : null;
+                    if (mesh == null || !mesh.isReadable) continue;
+                    var mats = mr.sharedMaterials; var verts = mesh.vertices; int nv = verts.Length;
+                    for (int sm = 0; sm < mesh.subMeshCount && sm < mats.Length; sm++)
+                    {
+                        var m = mats[sm]; if (m == null || !StencilTouched.TryGetValue(m.Pointer, out var t)) continue;
+                        var idx = mesh.GetIndices(sm); int ni = idx.Length; float lo = float.MaxValue, hi = float.MinValue;
+                        for (int k = 0; k < ni; k++) { float z = verts[idx[k]].z; if (z < lo) lo = z; if (z > hi) hi = z; }
+                        sb.AppendLine($"z {mr.name} sub {sm} {(t.comp != CompAlways ? "water" : "ground")} {lo:0.###}..{hi:0.###} root z {mr.transform.position.z:0.###}");
+                    }
+                }
+                return;
+            }
+            if (a.Length > 1 && a[1] != "feather") { _stencilClip = a[1] == "1"; _culledSignature = int.MinValue; if (!_stencilClip) StencilOff(); }
+            if (a.Length > 2 && a[1] == "feather")
+            {
+                // "stencil feather <width|0>": the dithered band on each shared edge.
+                float wdt = float.Parse(a[2], System.Globalization.CultureInfo.InvariantCulture);
+                _stencilFeather = wdt > 0; if (wdt > 0) _featherWidth = wdt;
+                _stencilClip = true; StencilOff(); _culledSignature = int.MinValue;
+            }
+            else if (a.Length > 2) _stencilOverlayAlpha = float.Parse(a[2], System.Globalization.CultureInfo.InvariantCulture);
+            sb.AppendLine($"feather {_stencilFeather} width {_featherWidth}; stencil clip {_stencilClip}, overlays under {_stencilOverlayAlpha} hidden: {_stencilNote}");
+        }
+    }
+}
