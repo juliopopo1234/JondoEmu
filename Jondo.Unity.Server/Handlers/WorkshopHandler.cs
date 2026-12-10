@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Sockets;
@@ -209,7 +209,7 @@ namespace Jondo.Unity.Server.Handlers
         public static async Task InventoryAsync(GameSession session)
         {
             await InventoryMessages.FromCatalogue.SendAsync(session);
-#if !JONDO_PROTOCOL_3_8
+#if !JONDO_MODERN_PROTOCOL
             await session.SendAsync(new Game.TagStoragesRefreshEvent([]));
 #endif
         }

@@ -11,7 +11,7 @@ public sealed record GameWireEnvelope(GameMessageKind Kind, int? Uid, Any Conten
 public sealed class GameCodec : IGameCodec
 {
     /// <summary>Game wire profile selected at build time.</summary>
-#if JONDO_PROTOCOL_3_8_2_5
+#if JONDO_PROTOCOL_DECEMBER
     public const string JondoVersion = "3.8.2.5";
 #elif JONDO_PROTOCOL_3_8_1_2
     public const string JondoVersion = "3.8.1.2";
