@@ -527,7 +527,8 @@ namespace Jondo.Unity.Server.Managers
         ///
         /// Returns whether anything happened, so the caller knows whether the click was answered.
         /// </remarks>
-        public static async Task<bool> OnInteractiveUsedAsync(GameSession session, long mapId, int elementId, int skillInstanceId = 0, Action<QuestBinding>? completedInspection = null)
+        public static async Task<bool> OnInteractiveUsedAsync(GameSession session, long mapId, int elementId, int skillInstanceId = 0,
+            Action<QuestBinding>? completedInspection = null, Action<QuestBinding>? continuedInspection = null)
         {
             using var context = SessionContext.Push(session);
             var stream = session.Stream;
@@ -660,6 +661,8 @@ namespace Jondo.Unity.Server.Managers
                         .All(maps => maps.Any(e => taken.Contains((binding.ObjectiveId, e.ElementId))));
                     if (!everyMap)
                     {
+                        continuedInspection?.Invoke(binding);
+                        await ReleaseInspectionAsync(session, binding, mapId, elementId, skillInstanceId);
                         Console.WriteLine($"[Quests] Objective {binding.ObjectiveId}: element {elementId} of map {mapId} inspected, more to go.");
                         moved = true;
                         break;
@@ -674,6 +677,10 @@ namespace Jondo.Unity.Server.Managers
                     if (counting == null) continue;
                     if (!CountTowards(counting, binding.ObjectiveId, binding.Times))
                     {
+                        // A partial inspection still owns the click, including StayOnMap.
+                        // It must not be reported as a completed objective or open scenery.
+                        continuedInspection?.Invoke(binding);
+                        await ReleaseInspectionAsync(session, binding, mapId, elementId, skillInstanceId);
                         Console.WriteLine($"[Quests] Objective {binding.ObjectiveId}: element {elementId} of map {mapId} pressed, {counting.Counted[binding.ObjectiveId]} of {binding.Times}.");
                         moved = true;
                         break;
@@ -683,6 +690,10 @@ namespace Jondo.Unity.Server.Managers
                     () => binding.AfterElement == 0 || SessionContext.State.ElementsUsed.Contains(binding.AfterElement)))
                 {
                     completedInspection?.Invoke(binding);
+                    // Tick refreshes the map, but does not end the client's pending use.
+                    // A shared action must remain usable without leaving this map first.
+                    if (binding.StayOnMap && session.MapId == mapId && InteractiveRegistry.HasActionsAt(mapId, elementId))
+                        await ReleaseInspectionAsync(session, binding, mapId, elementId, skillInstanceId);
                     moved = true;
                     break;
                 }
@@ -715,6 +726,29 @@ namespace Jondo.Unity.Server.Managers
             var run = Log?.Run(questId);
             if (run == null || run.Finished) return false;
             return Bindings.IsPicked(questId, name, candidate, SessionContext.State.CharacterId, run.Seed);
+        }
+
+        // Finish a quest-owned use that returns without travelling. A map snapshot
+        // does not acknowledge the action; the client must be released explicitly.
+        private static async Task ReleaseInspectionAsync(GameSession session, QuestBinding binding,
+            long mapId, int elementId, int skillInstanceId)
+        {
+            int skill = binding.SkillId;
+            if (InteractiveRegistry.TryResolveUse(mapId, elementId, skillInstanceId, out _, out var action))
+                skill = action.SkillId;
+            var source = Interactives.ByElementId(mapId, elementId);
+            await session.SendAsync(InteractiveUseMessages.Started(session, elementId, skill));
+            if (InteractiveRegistry.HasActionsAt(mapId, elementId))
+                await InteractiveUseMessages.ReleaseAsync(session, elementId, skill, source.Cell, binding.TypeId);
+            else
+            {
+                // Passive decor is registered without skills; preserve the pending
+                // quest's own action instead of redeclaring that empty decoration.
+                await session.SendAsync(InteractiveUseMessages.Ended(elementId));
+                await session.SendAsync(new Game.StatedElementUpdatedEvent(new(elementId, source.Cell, 0, true)));
+                await session.SendAsync(new Game.InteractiveElementUpdatedEvent(MapInteractiveMessages.Declaration(
+                    elementId, binding.TypeId, [new(skill, Interactives.SkillInstanceOf(elementId), null)], true)));
+            }
         }
 
         private static async Task PlayClickOutcomeAsync(GameSession session, QuestBinding binding)
@@ -2194,12 +2228,12 @@ namespace Jondo.Unity.Server.Managers
             Save(questId, run);
 
             await TellAsync(session, QuestStartedMessage, questId);
-            await session.SendAsync(new Game.QuestStartedEvent(questId));
+            await QuestStateService.SendProgressAsync(session, new Game.QuestStartedEvent(questId));
 
             // A companion's run, socketless, settles the objectives that are not his all the same
             // (SendStepAsync writes nothing without a stream): «Consejo de clase» started for a
             // companion by his master's talk asks his own class's master only.
-            await SendStepAsync(session, questId);
+            await SendStepAsync(session, questId, progressUpdate: true);
 
             // Companion quests that launch automatically alongside this one
             // (content/quests/objectives.json, kind "quests" with "starts"): each obeys its own
@@ -2332,7 +2366,7 @@ namespace Jondo.Unity.Server.Managers
         /// <summary>
         /// Tells the client where a quest has got to (idu), which is what the ieo asks for.
         /// </summary>
-        public static async Task SendStepAsync(GameSession session, int questId)
+        public static async Task SendStepAsync(GameSession session, int questId, bool progressUpdate = false)
         {
             using var context = SessionContext.Push(session);
             var stream = session.Stream;
@@ -2358,8 +2392,10 @@ namespace Jondo.Unity.Server.Managers
             }
             if (settled) Save(questId, run);
 
-            await session.SendAsync(new Game.QuestStepInformationEvent(
-                QuestMessages.Active(questId, run.StepId, Shown(log, run, step, objectives), run.Done)));
+            var information = new Game.QuestStepInformationEvent(
+                QuestMessages.Active(questId, run.StepId, Shown(log, run, step, objectives), run.Done));
+            if (progressUpdate) await QuestStateService.SendProgressAsync(session, information);
+            else await session.SendAsync(information);
         }
 
         /// <summary>
@@ -2825,14 +2861,14 @@ namespace Jondo.Unity.Server.Managers
                 // before the next step does. The tutorial shows that order 21 times, each after
                 // the lqn 55 that names the quest.
                 await TellAsync(session, QuestUpdatedMessage, questId);
-                await session.SendAsync(new Game.QuestStepValidatedEvent(questId, move.FinishedStep));
+                await QuestStateService.SendProgressAsync(session, new Game.QuestStepValidatedEvent(questId, move.FinishedStep));
             }
             else if (move.ObjectiveTicked && !move.StepFinished && move.TickedObjective != 0)
             {
                 // An objective done with more of the step to go: lqn 55 and ieb, as the tutorial's
                 // 2511 and 1629 go, objective by objective.
                 await TellAsync(session, QuestUpdatedMessage, questId);
-                await session.SendAsync(new Game.QuestObjectiveValidatedEvent(questId, move.TickedObjective));
+                await QuestStateService.SendProgressAsync(session, new Game.QuestObjectiveValidatedEvent(questId, move.TickedObjective));
             }
 
             // A step that leaves the quest under way pays before the next step goes out; the quest's
@@ -2842,7 +2878,7 @@ namespace Jondo.Unity.Server.Managers
 
             if (!move.QuestFinished)
             {
-                await SendStepAsync(session, questId);   // settles a companion's foreign objectives too
+                await SendStepAsync(session, questId, progressUpdate: true);   // settles a companion's foreign objectives too
 
                 // And the marks again, as after every ieb and idz of the captures.
                 if (session.HasTransport && (move.ObjectiveTicked || move.StepFinished))
@@ -2860,7 +2896,7 @@ namespace Jondo.Unity.Server.Managers
                 // of its followed box -- without it the box went on asking for an objective long
                 // done. Then the marks, which the quest done may change.
                 await TellAsync(session, QuestFinishedMessage, questId);
-                await session.SendAsync(new Game.QuestValidatedEvent(questId));
+                await QuestStateService.SendProgressAsync(session, new Game.QuestValidatedEvent(questId));
                 if (move.StepFinished) await PayAsync(session, move.FinishedStep);
                 FollowedQuests.Unfollow(SessionContext.State.CharacterId, questId);
                 if (session.HasTransport) await SendMarksAsync(session, session.MapId);
@@ -2910,7 +2946,7 @@ namespace Jondo.Unity.Server.Managers
         /// Hands over what a finished step promised.
         /// </summary>
         /// <remarks>
-        /// Items with their quantity, emotes, and the experience and kamas the reward's ratios are
+        /// Items with their quantity, titles, emotes, and the experience and kamas the reward's ratios are
         /// ratios of. The base is the client's own formula (<see cref="RewardFormula"/>), with the
         /// step's optimal level and duration: the tutorial's quest 1629 pays 141 experience at
         /// level 2 in the capture, and that is what it gives here.
@@ -2945,6 +2981,7 @@ namespace Jondo.Unity.Server.Managers
                 kamas += RewardFormula.Kamas(reward.KamasScale ? level : step.OptimalLevel,
                                              reward.KamasRatio, step.Duration);
                 items.AddRange(reward.Items);
+                if (reward.Titles.Count > 0) Titles.Grant(session.State.CharacterId, reward.Titles);
                 foreach (int emote in reward.Emotes) await Emotes.LearnAsync(session, emote);
             }
 
