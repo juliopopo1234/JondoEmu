@@ -67,6 +67,48 @@ namespace Jondo.Unity.Server.Managers
         /// <summary>Ankama's catalogue. Null until <see cref="Load"/> has run.</summary>
         public static QuestCatalogue? Book => _book;
 
+        // DPLN «Simulations périlleuses». Each native list is a set of alternatives.
+        // Match the dungeon catalogue to the character's level. The exact widths of
+        // the level bands are inferred, so use the nearest pair if a band is sparse.
+        private static int DrawTiwabbit(QuestRun run, int level, int previous = 0)
+        {
+            var step = _book?.Step(run.StepId);
+            if (step == null) return 0;
+            var options = step.Objectives.Where(o => o.MonsterId > 0)
+                .Select(o => (o.Id, Level: DungeonManager.All.Values
+                    .Where(d => d.Bosses.Contains(o.MonsterId) && d.OptimalLevel > 0)
+                    .Select(d => d.OptimalLevel).DefaultIfEmpty(0).Min()))
+                .Where(o => o.Level > 0 && o.Id != previous)
+                .OrderBy(o => Math.Abs(o.Level - level)).ToList();
+            var pool = options.Where(o => o.Level >= level - 20 && o.Level <= level + 10).ToList();
+            if (pool.Count == 0) pool = options.Take(2).ToList();
+            return pool.Count == 0 ? 0 : pool[Random.Shared.Next(pool.Count)].Id;
+        }
+
+        internal static async Task<long> ChangeTiwabbitAsync(GameSession session, long next, long reply)
+        {
+            var (quest, refusal) = reply switch
+            {
+                50163 => (2103, 38477),
+                50238 => (2104, 38533),
+                50223 => (2105, 38526),
+                _ => (0, 0)
+            };
+            if (quest == 0) return next;
+            var run = Log?.Run(quest);
+            long now = new DateTimeOffset(QuestLog.Clock()).ToUnixTimeSeconds();
+            if (run == null || run.Finished || run.Done.Contains(run.Seed)
+                || (run.AttemptStartedAt > 0 && now - run.AttemptStartedAt < 86400)) return refusal;
+            int pick = DrawTiwabbit(run, session.State.CharacterLevel, run.Seed);
+            if (pick == 0) return refusal;
+            run.Seed = pick;
+            run.AttemptStartedAt = now;
+            Save(quest, run);
+            await SendStepAsync(session, quest, progressUpdate: true);
+            return next;
+        }
+
+
         /// <summary>This character's log. Null before entering the world.</summary>
         public static QuestLog? Log => SessionContext.State.Quests;
 
@@ -176,7 +218,9 @@ namespace Jondo.Unity.Server.Managers
             var log = new QuestLog(_book,
                 () => SessionContext.State.CharacterLevel,
                 () => SessionContext.State.MapId,
-                op => Almanax.Scalar(op) ?? facts.Scalar(op),
+                op => OsatopiaSeason.Enabled && op == "SC" ? 5 :
+                      OsatopiaSeason.Enabled && op == "ST" ? 7 :
+                      Almanax.Scalar(op) ?? facts.Scalar(op),
                 achievement => SessionContext.State.Achievements?.Has(achievement) ?? false,
                 (op, key, flag) => facts.Count(op, key, flag));
 
@@ -509,9 +553,12 @@ namespace Jondo.Unity.Server.Managers
             {
                 Console.WriteLine($"[Quests] Could not collect {wanted}x{itemId} " +
                                   $"for objective {objective.Id}; it is left unmarked.");
+                return false;
             }
 
-            return taken;
+            // What a hand-over takes is said in the chat, as when a conversation takes an item.
+            await session.SendAsync(InfoMessages.ItemChange(InfoMessages.ItemLost, wanted, itemId));
+            return true;
         }
 
         /// <summary>
@@ -668,6 +715,7 @@ namespace Jondo.Unity.Server.Managers
                     continue;
                 }
                 if (binding.Kind != QuestBindingKind.Click) continue;
+                if (binding.ObjectiveId == 4628 && !SainBallotin.Paired(session.State, true)) continue;
                 if (binding.QuestId == SnowmanContestQuest && !PlayerCriteria.Met("Qt<642,300", mapId)) continue;
                 if (!binding.AppliesToClick(condition => ItemCriteria.Holds(condition))) continue;
                 // Only the named action counts: «Ir a Astrub.» of a temple's statue is a way, not a prayer.
@@ -1092,7 +1140,7 @@ namespace Jondo.Unity.Server.Managers
         {
             if (!InHand(binding)) return false;
             int Held(int gid) => Equipment.HowMany(session, gid);
-            long Age(int gid) => Equipment.MinutesSinceReceived(session, gid, DateTimeOffset.UtcNow);
+            long Age(int gid) => Equipment.MinutesSinceReceived(session, gid, Jondo.Unity.World.Quests.QuestCriterion.Now);
             var verdict = binding.Trail(mapId, elementId, Held, Age);
             if (verdict != QuestTrail.Next)
             {
@@ -1535,7 +1583,9 @@ namespace Jondo.Unity.Server.Managers
             // step already in hand.
             bool talkFirst = binding.Kind == QuestBindingKind.Talk || binding.Kind == QuestBindingKind.Reply;
             if (talkFirst) await TickAsync(session, binding.QuestId, binding.ObjectiveId);
-            var gifts = binding.QuestId == 748 && binding.ObjectiveId == 4731
+            var gifts = binding.ObjectiveId == 4628
+                ? new[] { (Item: SainBallotin.Amulet(session.State.Sex), Count: 1) }
+                : binding.QuestId == 748 && binding.ObjectiveId == 4731
                 ? VulkaniaInvestigation.Analysis(log.Run(748)!.Seed, gid => Equipment.HowMany(session, gid))
                 : binding.Gives;
             foreach (var (item, count) in gifts)
@@ -1698,6 +1748,7 @@ namespace Jondo.Unity.Server.Managers
         public static async Task OnMapEnteredAsync(GameSession session, long mapId, int subAreaId)
         {
             using var context = SessionContext.Push(session);
+            await NightmareInvestigation.LeaveAnchorAsync(session);
             await OldCharacterReachesTheDofusariumAsync(session, mapId);
             var log = Log;
 
@@ -1766,10 +1817,25 @@ namespace Jondo.Unity.Server.Managers
                         // receptáculo de los dofus» (16271), reached by the Pandala zaap before the
                         // bridge is crossed and the palace seen, ticked ahead of both.
                         if (run.Done.Contains(objective.Id) || !Revealed(step, objective, run)) continue;
+                        // An "all" itinerary (the Trool Fair survey) records distinct visits
+                        // across logins. Its negative marks start at the configured base.
+                        if (binding.AllMaps && binding.Marks < 0 && binding.PickMaps.Count > 0)
+                        {
+                            var visited = SessionContext.State.ElementsUsed;
+                            int mark = binding.Marks;
+                            bool complete = true;
+                            foreach (long stop in binding.PickMaps)
+                            {
+                                if (stop == mapId && visited.Add(mark))
+                                    DatabaseManager.RememberElement(GameState.CharacterId, mark);
+                                complete &= visited.Contains(mark--);
+                            }
+                            if (!complete) continue;
+                        }
                         // An arrival at the end of a trail counts only with its last clue fresh: the
                         // White Shadow's cave, reached with the Second Clue under two minutes old.
                         if (Bindings.TrailOf(objective.Id) is { } trail && !trail.TrailWarm(gid => Equipment.HowMany(session, gid),
-                            gid => Equipment.MinutesSinceReceived(session, gid, DateTimeOffset.UtcNow))) continue;
+                            gid => Equipment.MinutesSinceReceived(session, gid, Jondo.Unity.World.Quests.QuestCriterion.Now))) continue;
 
                         await CloseSharedAsync(session, binding);
                     }
@@ -1870,6 +1936,26 @@ namespace Jondo.Unity.Server.Managers
             }
         }
 
+        /// <summary>A lineage has been chosen: the objectives bound as «lineage» in hand close.</summary>
+        public static async Task OnLineageChosenAsync(GameSession session)
+        {
+            using var context = SessionContext.Push(session);
+            var log = Log;
+            if (log == null || _book == null) return;
+            foreach (var run in new List<QuestRun>(log.Doing()))
+            {
+                var step = _book.Step(run.StepId);
+                if (step == null) continue;
+                foreach (var objective in step.Objectives)
+                {
+                    var binding = Bindings.Of(objective.Id);
+                    if (binding == null || binding.Kind != QuestBindingKind.Lineage) continue;
+                    if (run.Done.Contains(objective.Id) || !Revealed(step, objective, run)) continue;
+                    await CloseAsync(session, binding);
+                }
+            }
+        }
+
         /// <summary>
         /// Whether an «enter» or «walk» row is waiting for this map: its own map, or one of the maps
         /// it picks from that this character's draw made live («pick» with «maps»).
@@ -1899,7 +1985,16 @@ namespace Jondo.Unity.Server.Managers
                     && binding.ElementActions.GetValueOrDefault((mapId, elementId)).Read)
                     await UseDistinctElementAsync(session, binding, mapId, elementId);
             }
+            // An objective that only asks for the click is content with the document opened by it: the
+            // frescoes of 2557 and the museum's book of 1612 were shown and never counted.
+            if (ClickedByReading(Bindings.At(mapId, elementId), mapId, elementId))
+                await OnInteractiveUsedAsync(session, mapId, elementId, 0);
         }
+
+        /// <summary>Whether a quest waits for a plain click on an element that opens a document.</summary>
+        internal static bool ClickedByReading(IEnumerable<QuestBinding> bindings, long mapId, int elementId)
+            => bindings.Any(binding => binding.Kind == QuestBindingKind.Click
+                && !binding.ElementActions.GetValueOrDefault((mapId, elementId)).Read);
 
         private static IEnumerable<QuestBinding> ReadObjectivesReady()
         {
@@ -2045,10 +2140,18 @@ namespace Jondo.Unity.Server.Managers
                 if (objective.Id != objectiveId) continue;
                 if (!Revealed(step, objective, run)) return false;
                 if (!MapClearForReply(Bindings.Of(objectiveId), session.MapId, MobSpawnManager.HasGroups)) return false;
+                int reward = 0;
+                if (OsatopiaSeason.Enabled && questId == OsatopiaSeason.DailyQuest)
+                {
+                    reward = OsatopiaSeason.DailyReward();
+                    if (reward == 0 || session.MapId != objective.MapId ||
+                        session.State.OpenDialogueNpcId != objective.NpcId) return false;
+                }
                 if (objective.ItemId != 0 && !await HandOverAsync(session, objective)) return false;
                 if (objective.SoulMonster != 0 && !await HandOverSoulsAsync(session, objective)) return false;
                 if (!await UsedWithWhatItTakesAsync(session, objectiveId)) return false;
                 await TickAsync(session, questId, objectiveId);
+                if (reward != 0 && run.Finished) await OsatopiaSeason.GrantAsync(session, reward);
                 // Whoever the use brings out: the spirit the holy water calls up.
                 var used = Bindings.Of(objectiveId);
                 if (used != null && used.Kind == QuestBindingKind.Use && used.ShowsNpc != 0)
@@ -2149,8 +2252,11 @@ namespace Jondo.Unity.Server.Managers
         /// <summary>
         /// A reply has been chosen in a conversation: an objective bound to it closes.
         /// </summary>
+        /// <param name="npcId">Who heard it. A goodbye is said to many: 7846 closed both 4298, of
+        /// Circé, and 4302, of Mac Givré on another map. Zero when nobody in particular did.</param>
         /// <returns>The objectives it closed, so a reply that also «completes» one of them still hands its gift.</returns>
-        public static async Task<List<int>> OnReplyChosenAsync(GameSession session, long reply, Func<bool>? canShare = null)
+        public static async Task<List<int>> OnReplyChosenAsync(GameSession session, long reply, Func<bool>? canShare = null,
+            int npcId = 0)
         {
             using var context = SessionContext.Push(session);
             var closed = new List<int>();
@@ -2173,6 +2279,7 @@ namespace Jondo.Unity.Server.Managers
                     var binding = Bindings.Of(objective.Id);
                     if (binding == null || binding.Kind != QuestBindingKind.Reply) continue;
                     if (!binding.Replies.Contains((int)reply)) continue;
+                    if (npcId != 0 && binding.NpcId != 0 && binding.NpcId != npcId) continue;
                     bool done = canShare == null ? await CloseAsync(session, binding)
                                                  : await CloseSharedAsync(session, binding, canShare);
                     if (done) closed.Add(objective.Id);
@@ -2241,7 +2348,10 @@ namespace Jondo.Unity.Server.Managers
                     // After what comes before it: the cake made before the recipe is read does not
                     // count (Dofus pour les noobs warns of exactly that).
                     if (!Revealed(step, objective, run)) continue;
-                    if (!made.TryGetValue(objective.ItemId, out int count) || count < objective.ItemCount) continue;
+                    if (run.Done.Contains(objective.Id) || !made.TryGetValue(objective.ItemId, out int count) || count <= 0) continue;
+                    // Count bench output across batches. Materials already owned when the recipe
+                    // becomes available must not count towards this objective.
+                    if (!CountTowards(run, objective.Id, objective.ItemCount, count)) continue;
                     await TickAsync(session, run.QuestId, objective.Id);
                 }
             }
@@ -2249,7 +2359,9 @@ namespace Jondo.Unity.Server.Managers
 
         /// <summary>
         /// Closes the objectives in hand bound to others being done (QuestBindingKind.Objectives):
-        /// the tutorial's 19253, once 1629's five resources are gathered.
+        /// the tutorial's 19253, once 1629's five resources are gathered. Also those bound to a quest
+        /// that is done only once and was finished before they came up («Las cuatro voluntades», 2122,
+        /// taken after the riders' last quests): it will not finish again to close them.
         /// </summary>
         internal static async Task AfterObjectivesAsync(GameSession session)
         {
@@ -2270,11 +2382,20 @@ namespace Jondo.Unity.Server.Managers
                         QuestBindingKind.Beat when binding.VictoryQuest != 0 =>
                             log.Finished(binding.VictoryQuest) && binding.AfterObjectives.All(log.ObjectiveDone)
                             && (binding.Criterion.Length == 0 || ItemCriteria.Holds(binding.Criterion)),
+                        QuestBindingKind.Lineage => Lineages.OfBreed(SessionContext.State.Breed).Count == 0,
+                        QuestBindingKind.Quests => binding.Quests.Any(DoneForGood)
+                            && binding.AfterObjectives.All(before => run.Done.Contains(before) || log.ObjectiveDone(before))
+                            && (binding.Criterion.Length == 0 || ItemCriteria.Holds(binding.Criterion)),
                         _ => false,
                     };
-                    if (ready) await CloseAsync(session, binding);
+                    if (!ready) continue;
+                    if (binding.Kind == QuestBindingKind.Quests && binding.Gives.Count == 0)
+                        await TickAsync(session, run.QuestId, objective.Id);
+                    else await CloseAsync(session, binding);
                 }
             }
+
+            bool DoneForGood(int quest) => log.Finished(quest) && _book.Of(quest) is { Repeatable: false };
         }
 
         /// <summary>
@@ -2284,6 +2405,8 @@ namespace Jondo.Unity.Server.Managers
         /// </summary>
         private static async Task AfterQuestFinishedAsync(GameSession session, int finishedQuestId)
         {
+            if (finishedQuestId == 2501) await Handlers.Minawax.ClearAsync(session);
+            if (finishedQuestId == 2546) await FossilAmber.FinishAsync(session);
             using var context = SessionContext.Push(session);
             var log = Log;
             if (log == null || _book == null) return;
@@ -2298,7 +2421,10 @@ namespace Jondo.Unity.Server.Managers
                 if (run == null || run.Finished || run.Done.Contains(binding.ObjectiveId)) continue;
                 if (binding.Criterion.Length > 0 && !ItemCriteria.Holds(binding.Criterion)) continue;
                 if (binding.AfterObjectives.Any(before => !run.Done.Contains(before) && !log.ObjectiveDone(before))) continue;
-                await TickAsync(session, binding.QuestId, binding.ObjectiveId);
+                // A linked quest may earn a one-time parent reward in addition
+                // to its repeatable step reward (the Met'Hache prototype).
+                if (binding.Gives.Count != 0) await CloseAsync(session, binding);
+                else await TickAsync(session, binding.QuestId, binding.ObjectiveId);
             }
         }
 
@@ -2539,6 +2665,10 @@ namespace Jondo.Unity.Server.Managers
             var run = log.Start(questId, ignoreCriteria);
             if (run == null) return false;
             if (interview != 0) run.Seed = interview;
+            if (SkaleTraining.IsYear(questId))
+                run.Seed = SkaleTraining.Draw(QuestCriterion.OnParisClock(QuestLog.Clock()));
+            if (questId is >= 2103 and <= 2105)
+                run.Seed = DrawTiwabbit(run, session.State.CharacterLevel);
             // Catalogue 936: a retained Broken Heart selects Matt, otherwise Régisse.
             if (questId == 936) run.Seed = Equipment.HowMany(session, 12524) > 0 ? 1453 : 1451;
             if (questId == VulkaniaWager.Quest)
@@ -2958,7 +3088,8 @@ namespace Jondo.Unity.Server.Managers
         /// the same one be taken again the moment it was handed in.
         /// </summary>
         private static bool OfferedAlreadyToday(int questId)
-            => QuestLog.IsShellHunt(questId) ? VulkaniaShells.TicketCoolingDown(SessionContext.Current)
+            => OsatopiaSeason.Enabled && questId == OsatopiaSeason.DailyQuest ? OsatopiaSeason.DailyReward() == 0
+                : QuestLog.IsShellHunt(questId) ? VulkaniaShells.TicketCoolingDown(SessionContext.Current)
                 : Almanax.IsOffering(questId) && Almanax.OfferedToday(SessionContext.State.AchievementTallies, questId);
 
         /// <summary>Whether this character may take that quest now: not in hand, allowed, and not an offering already made today.</summary>
@@ -3245,6 +3376,8 @@ namespace Jondo.Unity.Server.Managers
             if (move.Nothing) return;
 
             await AfterMoveAsync(session, questId, move);
+            if (move.TickedObjective == objectiveId)
+                await TiredItems.ObjectiveDoneAsync(session, questId, objectiveId, log.ObjectiveDone);
 
             if (move.TickedObjective == objectiveId && KwismasOrders.IsOrder(questId)
                 && Book?.Objective(objectiveId)?.MonsterId > 0)
@@ -3445,6 +3578,17 @@ namespace Jondo.Unity.Server.Managers
             }
 
             if (levelled) await Achievements.AfterLevelAsync(session);
+        }
+
+        internal static async Task RepeatMarketCircuitAsync(GameSession session)
+        {
+            if (Log?.Run(2109) is not { Finished: false } run || !run.Done.Contains(15674)) return;
+            run.Done.RemoveWhere(id => id >= 15675 && id <= 15680);
+            // The six second-pass markets own the nine marks numbered 11 to 19.
+            if (SessionContext.State.ElementsUsed.RemoveWhere(e => e >= -2109019 && e <= -2109011) > 0)
+                DatabaseManager.ForgetElements(SessionContext.State.CharacterId, -2109019, -2109011);
+            Save(2109, run);
+            await SendJournalAsync(session);
         }
 
         internal static async Task AbandonAttemptAsync(GameSession session, int questId)

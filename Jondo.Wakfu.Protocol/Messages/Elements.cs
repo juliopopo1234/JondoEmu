@@ -1,0 +1,208 @@
+using Jondo.Wakfu.Protocol.Wire;
+
+namespace Jondo.Wakfu.Protocol.Messages;
+
+/// <summary>How something to use of the world is now; what it is and where it stands the client already has.</summary>
+public sealed record ElementState(long Id, short State)
+{
+    private const int StatePart = 2, OwnPart = 3, PlacePart = 6, SitterPart = 8;
+
+    public bool Visible { get; init; } = true;
+    public bool Usable { get; init; } = true;
+
+    /// <summary>Nobody walks through it.</summary>
+    public bool Blocks { get; init; }
+
+    public byte Direction { get; init; }
+
+    /// <summary>For a seat, who sits on it, or 0; null for everything else.</summary>
+    public long? Sitter { get; init; }
+
+    /// <summary>Nobody sees through it.</summary>
+    public bool Hides { get; init; }
+
+    /// <summary>For what somebody has put there and may take away; null for all that is always there.</summary>
+    public FurnitureSpot? Spot { get; init; }
+
+    /// <summary>For the board of a building of a haven world, which one it is of.</summary>
+    public long? Building { get; init; }
+
+    public byte[] Pack()
+    {
+        List<(int, byte[])> parts = [StateOfIt];
+        if (Spot is { } spot)
+            parts.Add((spot.IsPlain ? OwnPart : PlacePart, spot.Pack()));
+        if (Building is { } building)
+            parts.Add((OwnPart, new WireWriter().Long(building).ToArray()));
+        if (Sitter is { } sitter)
+            parts.Add((SitterPart, new WireWriter().Long(sitter).ToArray()));
+        return SerialParts.Pack([.. parts]);
+    }
+
+    private (int, byte[]) StateOfIt => (StatePart, new WireWriter()
+        .Short(State)
+        .Bool(Visible)
+        .Bool(Usable)
+        .Bool(false)                                      // taken by somebody else
+        .Bool(Blocks)
+        .Bool(Hides)
+        .Byte(Direction)
+        .Int(0)                                           // belongs to a challenge, or to the almanac
+        .ToArray());
+}
+
+/// <summary>Where a piece of furniture has been put, and whose it is.</summary>
+/// <param name="IsPlain">Whether it is only there to be looked at, which the client writes elsewhere.</param>
+/// <param name="HasLook">Whether it says which item it looks like.</param>
+public sealed record FurnitureSpot(int X, int Y, short Altitude, byte Turn, long Owner, bool IsPlain, bool HasLook)
+{
+    private const int ByItsModel = -1;
+
+    public byte[] Pack()
+    {
+        WireWriter writer = new WireWriter().Int(X).Int(Y).Short(Altitude).Byte(Turn).Long(Owner).Bool(false);
+        return (HasLook ? writer.Int(ByItsModel) : writer).ToArray();
+    }
+}
+
+/// <summary>
+/// The player is around this cell: the client loads the squares of map near it, and forgets what was in the others.
+/// It never does by itself, however far it walks.
+/// </summary>
+public sealed record MapCenter(int X, int Y) : IToClient
+{
+    public void Write(WireWriter writer) => writer.Int(X).Int(Y);
+}
+
+/// <summary>The things to use around the player. The client only takes those of the squares of map it has loaded.</summary>
+public sealed record ElementsAppear(IReadOnlyList<ElementState> Elements) : IToClient
+{
+    public void Write(WireWriter writer)
+    {
+        writer.Short(Elements.Count);
+        foreach (ElementState element in Elements)
+        {
+            byte[] data = element.Pack();
+            writer.Long(element.Id).Short(data.Length).Raw(data);
+        }
+    }
+}
+
+/// <summary>Things to use that the map does not have, each made like one of the client's models and put in a cell.</summary>
+public sealed record ElementsPut(IReadOnlyList<(ElementState Element, long Model, int X, int Y, short Altitude)> Elements) : IToClient
+{
+    public void Write(WireWriter writer)
+    {
+        writer.Short(Elements.Count);
+        foreach (var (element, model, x, y, altitude) in Elements)
+        {
+            byte[] data = element.Pack();
+            writer.Long(element.Id).Long(model).Short(data.Length).Raw(data).Long(Cell(x, y, altitude));
+        }
+    }
+
+    /// <summary>A cell in one number, as the client packs them.</summary>
+    private static long Cell(int x, int y, short altitude) => ((x + 131071L) & 262143) << 28 | ((y + 131071L) & 262143) << 10 | ((altitude + 511L) & 1023);
+}
+
+/// <summary>Things to use that are there no more.</summary>
+public sealed record ElementsGone(IReadOnlyList<long> Ids) : IToClient
+{
+    public void Write(WireWriter writer)
+    {
+        writer.Short(Ids.Count);
+        foreach (long id in Ids)
+            writer.Long(id);
+    }
+}
+
+/// <summary>Something to use that is around has changed.</summary>
+public sealed record ElementChanges(ElementState Element) : IToClient
+{
+    public void Write(WireWriter writer)
+    {
+        byte[] data = Element.Pack();
+        writer.Long(Element.Id).Short(data.Length).Raw(data);
+    }
+}
+
+/// <summary>Somebody sits down on a seat.</summary>
+public sealed record SitsDown(long CharacterId, long SeatId) : IToClient
+{
+    public void Write(WireWriter writer) => writer.Byte(Occupation.Begins).Short(Occupation.Sitting).Long(SeatId).Long(CharacterId);
+}
+
+/// <summary>Somebody gets up from its seat.</summary>
+/// <param name="Slowly">Being seen to; otherwise it is on its feet at once.</param>
+public sealed record GetsUp(long CharacterId, bool Slowly) : IToClient
+{
+    public void Write(WireWriter writer) => writer.Byte(Slowly ? Occupation.Cancelled : Occupation.Ends).Short(Occupation.Sitting).Long(CharacterId).Int(0); // and nothing else to say
+}
+
+/// <summary>One of the exchanges of a machine, so many times.</summary>
+public readonly record struct MachineExchangeRequest(int Exchange, long ElementId, int Machine, int Times, long CharacterId)
+{
+    public static MachineExchangeRequest Read(WireReader body)
+    {
+        int machine = body.Int();
+        long element = body.Long();
+        return new(body.Int(), element, machine, body.Short(), body.Long());
+    }
+}
+
+/// <summary>What has come out of some items that have been broken.</summary>
+public sealed record ItemsRecycled(int Items, int Got) : IToClient
+{
+    public void Write(WireWriter writer) => writer.Int(Got).Int(Items);
+}
+
+/// <summary>The player does something with an element: 0 is to use it, 24 to learn it, as with a zaap.</summary>
+public sealed record ElementActionRequest(long ElementId, short Action)
+{
+    public static ElementActionRequest Read(WireReader body) => new(body.Long(), body.Short());
+}
+
+/// <summary>The player goes through a teleporter, by the exit it chose or the only one there is.</summary>
+public sealed record TeleporterUseRequest(long ElementId, int ExitId)
+{
+    /// <summary>For a dungeon: playing at its own level for the better winnings, and how hard.</summary>
+    public bool Competitive { get; init; }
+    public int Stasis { get; init; }
+
+    public static TeleporterUseRequest Read(WireReader body) =>
+        new(body.Long(), body.Int()) { Competitive = body.Bool(), Stasis = body.Int() };
+}
+
+/// <summary>The player leaves from a zaap or its like towards another; both are numbered as the elements they are.</summary>
+public sealed record TravelRequest(long FromId, long ToId)
+{
+    public static TravelRequest Read(WireReader body) => new(body.Long(), body.Long());
+}
+
+/// <summary>The ways to travel the client tells apart.</summary>
+public enum TravelKind : byte
+{
+    Zaap = 1,
+    Drago = 2,
+}
+
+/// <summary>Where the account can travel to. It stays until the client closes.</summary>
+public sealed record KnownTravels(IReadOnlyDictionary<TravelKind, IReadOnlyList<int>> Known) : IToClient
+{
+    /// <summary>The place of this among all that the client keeps with the account.</summary>
+    private const int TransportsBlock = 12;
+
+    public void Write(WireWriter writer)
+    {
+        var all = new ProtoWriter();
+        foreach ((TravelKind kind, IReadOnlyList<int> ids) in Known)
+        {
+            ProtoWriter one = new ProtoWriter().Number(1, (int)kind);
+            foreach (int id in ids)
+                one.Number(2, id);
+            all.Message(1, one);
+        }
+
+        writer.Int(1).Int(TransportsBlock).Block(all.ToArray());
+    }
+}

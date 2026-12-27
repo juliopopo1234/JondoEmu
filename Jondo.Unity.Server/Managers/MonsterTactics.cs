@@ -27,7 +27,8 @@ namespace Jondo.Unity.Server.Managers
     ///   heal     the life it gives back to the most wounded of its side, if any is wounded
     ///   debuff   AP and MP taken from an enemy that still has them
     ///   buff     once a turn, and only when nothing better is at hand
-    ///   summon   once a turn, when a cell next to it is free
+    ///   summon   once a turn, when a cell next to it is free; a monster whose spell states more
+    ///            casts a turn repeats that one spell up to them
     ///
     /// divided by what it costs, and a little less for every cell it has to walk. The fight's
     /// own limits apply: per turn, per target, and the cooldown.
@@ -840,7 +841,8 @@ namespace Jondo.Unity.Server.Managers
             var mirrored = MirroredFroms(board, monster, portalCells, enemies, reach);
 
             // One summon a turn, whichever spell brings it: a Feca with three of them spent a whole
-            // turn putting out barricades.
+            // turn putting out barricades. A monster repeats the one it cast when the spell states
+            // more than one a turn: Hyakune puts out his three eyes in the same turn (20041).
             bool summoned = spells.Any(s => s.Summons && monster.LanzadosEsteTurno.TryGetValue(s.Id, out int n) && n > 0);
 
             foreach (var spell in spells)
@@ -848,15 +850,17 @@ namespace Jondo.Unity.Server.Managers
                 if (spell.Cost < 0 || spell.Cost > monster.CurrentAP) continue;
                 // A javelin that hits and leaves its lance is a blow first: only the spells that
                 // do nothing but summon wait for the next turn.
-                if (spell.Summons && summoned && !spell.Offensive) continue;
+                monster.LanzadosEsteTurno.TryGetValue(spell.Id, out int thisTurn);
+                bool repeats = spell.Summons && spell.PerTurn > 1 && thisTurn > 0 && spell.Cost > 0
+                               && monster.MonsterId > 0 && !monster.IsBot;
+                if (spell.Summons && summoned && !spell.Offensive && !repeats) continue;
                 if (spell.Cost == 0 && spell.Utility <= 0 && !spell.Offensive) continue;
                 if (monster.Recarga.TryGetValue(spell.Id, out int wait) && wait > 0) continue;
-                monster.LanzadosEsteTurno.TryGetValue(spell.Id, out int thisTurn);
                 if (spell.PerTurn > 0 && thisTurn >= spell.PerTurn) continue;
                 // Support once a turn: a monster that buffs itself three times has wasted two.
                 // And anything free once a turn too, or a free spell is cast until the cap.
                 // A meal is neither: the Famished Doll eats two summons a turn (710).
-                if ((!spell.Offensive || spell.Cost == 0) && thisTurn > 0 && !(spell.EatsSummons && spell.PerTurn > 1)) continue;
+                if ((!spell.Offensive || spell.Cost == 0) && thisTurn > 0 && !repeats && !(spell.EatsSummons && spell.PerTurn > 1)) continue;
 
                 // Nearest cells first, and an aim weighed from the nearest cell it can be cast from:
                 // farther away it is worth the same and costs the walk -- unless where it is cast
@@ -1794,10 +1798,26 @@ namespace Jondo.Unity.Server.Managers
                         if (board.Walkable(cell)) aims.Add(cell);
                 }
 
-                // The last ally to fall comes back on a free cell by the caster.
+                // The last ally to fall comes back on a free cell by the caster, or, when the spell
+                // does not reach that near, on the free ones in its range nearest the enemy: Cycle
+                // (2403) goes from 5 to 10 cells, and with the enemy next to him Grolloum had no
+                // cell to try and brought nobody back.
                 if (spell.Rows.Any(r => r.EffectId is Revives or RevivesToo))
+                {
                     foreach (int cell in MapGeometry.GetNeighbors(from))
                         if (board.Walkable(cell) && !board.Occupied(cell)) aims.Add(cell);
+                    if (spell.MinRange > 1)
+                    {
+                        int reach = spell.ReachFor(monster);
+                        foreach (int cell in Enumerable.Range(0, MapGeometry.MaxCells)
+                                     .Where(c => { int d = MapGeometry.Distance(from, c); return d >= spell.MinRange && d <= reach; })
+                                     .Where(c => board.Walkable(c) && !board.Occupied(c) && OnItsLines(spell, from, c))
+                                     .Where(c => !spell.NeedsLineOfSight || board.Sees(from, c))
+                                     .OrderBy(c => enemies.Select(e => MapGeometry.Distance(c, e.CellId)).DefaultIfEmpty(0).Min())
+                                     .Take(SummonCellsTried))
+                            aims.Add(cell);
+                    }
+                }
 
                 // A portal goes by the enemy, its way out, and by the caster, its way in.
                 if (spell.LaysPortals)
@@ -1977,11 +1997,8 @@ namespace Jondo.Unity.Server.Managers
 
                     if (id is KillsAndReplaces or KillsAndReplacesBySummon)
                     {
-                        // Most replacements transform a friendly summon. The Dark Hornbeam's
-                        // Invocation de Pousse (6383) explicitly needs an enemy summon (J).
-                        bool enemySummon = row.TargetMask == "J";
                         var replaced = ReachOf(board, row, caster, castFrom, castAim)
-                            .FirstOrDefault(w => w.EsInvocado && (w.TeamId != monster.TeamId) == enemySummon);
+                            .FirstOrDefault(w => CanReplace(caster, row, w));
                         if (replaced != null && !summoned && row.DiceNum > 0 && EffectEngine.CasterMeets(caster, row))
                         {
                             value += p * (SummonStanding(monster, caster, row) + 15 * (Nearest(castFrom) - Nearest(replaced.CellId)));
@@ -2100,6 +2117,14 @@ namespace Jondo.Unity.Server.Managers
                             blows.TryGetValue(who, out double had);
                             blows[who] = had + who.CurrentHP * p;
                         }
+
+                        // One of its own summons eaten on purpose: the row names it (F) and another
+                        // gives the caster something for it. Uwabami's 17207 swallows its bottle for
+                        // 100 % damage; weighed as nothing, it never did.
+                        if (reached.Any(w => w.TeamId == monster.TeamId && w != caster && w.EsInvocado
+                                             && NamedBy(row.TargetMask, w.MonsterId))
+                            && rows.Any(r => r.EffectId is 120 or 138 && r.DiceNum > 0 && r.TargetMask == "C"))
+                            value += OwnSummonEaten * p;
                         continue;
                     }
 
@@ -2172,12 +2197,13 @@ namespace Jondo.Unity.Server.Managers
                     // The fixed heals of the other elements too (2998 to 3002), grown by their own
                     // characteristic: the Amargura de la Psicopompa heals in his best element (32950).
                     if (id == Jondo.Unity.World.Combat.EffectSupport.FireHeal || id == Jondo.Unity.World.Combat.EffectSupport.HealPercent
-                        || EffectEngine.IsFixedHeal(id))
+                        || id == Jondo.Unity.World.Combat.EffectSupport.FlatHeal || EffectEngine.IsFixedHeal(id))
                     {
                         foreach (var who in reached)
                         {
                             double amount = id == Jondo.Unity.World.Combat.EffectSupport.HealPercent
                                 ? who.MaxHP * Average(row) / 100.0
+                                : id == Jondo.Unity.World.Combat.EffectSupport.FlatHeal ? Average(row)
                                 : id == Jondo.Unity.World.Combat.EffectSupport.FireHeal
                                     ? Average(row) * (100 + Math.Max(0, caster.Intelligence)) / 100.0
                                     : Average(row) * (100 + Math.Max(0, EffectEngine.FixedHealPoints(row, caster, board.Round))) / 100.0;
@@ -2426,6 +2452,13 @@ namespace Jondo.Unity.Server.Managers
 
         /// <summary>What the life a creature that hands blows back loses to them is worth, as a share of it.</summary>
         private const double EchoSelfCost = 0.3;
+
+        /// <summary>What a summon of its own eaten for what it gives is worth: more than a plain blow.</summary>
+        private const double OwnSummonEaten = 120;
+
+        /// <summary>Whether a row's mask names this very creature («F6378»).</summary>
+        private static bool NamedBy(string? mask, int monster)
+            => (mask ?? "").Split(',').Any(part => part.Trim() == "F" + monster);
 
         /// <summary>
         /// The base damage a spell has gained on its caster (293, «+#3 de daños básicos»): what Ira de
@@ -2689,6 +2722,21 @@ namespace Jondo.Unity.Server.Managers
 
         /// <summary>The life from which a summon counts whole for standing on the board: a turret, a doll.</summary>
         private const double SturdySummonLife = 1500;
+
+        // Graine de Dremoan (2415) replaces a zombie on either side (A,E74,g).
+        // The player's summon bears state 74 after Pourrissement accéléré. The other
+        // route is a monster revived by Dremoan, which may have no summoner.
+        private static bool IsDremoanSeed(SpellEffect row)
+            => row.EffectId == KillsAndReplaces && row.DiceNum == 2971;
+
+        private static bool CanReplace(Fighter caster, SpellEffect row, Fighter target)
+        {
+            if (IsDremoanSeed(row))
+                return target != caster && target.Buffs.TieneEstado(74)
+                    && (target.EsInvocado || (target.IsMonster && target.TeamId == caster.TeamId));
+            // Most replacements target a friendly summon. The Dark Hornbeam needs an enemy summon (J).
+            return target.EsInvocado && (target.TeamId != caster.TeamId) == (row.TargetMask == "J");
+        }
 
         /// <summary>
         /// What a creature put down is worth for standing on the board -- blocking, taking blows,

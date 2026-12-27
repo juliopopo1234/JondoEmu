@@ -226,6 +226,12 @@ namespace Jondo.Unity.World.Content
         public int Marks { get; init; }
 
         /// <summary>
+        /// Marks the reply wipes ("unmarks"): Bonoboru shows himself on the statue's nose by one, and a
+        /// wrong answer sends him away until he is looked for again.
+        /// </summary>
+        public IReadOnlyList<int> Unmarks { get; init; } = Array.Empty<int>();
+
+        /// <summary>
         /// A range of marks and a count («marksBelow»: lowest, highest, count): the reply is offered
         /// while fewer than that many of the character's marks fall in the range. The bounty hunter
         /// of Amakna's militia hands over a primaton for each criminal brought to justice, nine at
@@ -443,6 +449,12 @@ namespace Jondo.Unity.World.Content
 
         /// <summary>The NPC's offered food restores life outside combat ("restoresLife").</summary>
         public bool RestoresLife { get; init; }
+
+        /// <summary>What the reply gives has its effects rolled anew each time ("rolls"), as a thing just made.</summary>
+        public bool RollsGift { get; init; }
+
+        /// <summary>The energy this reply costs ("spendsEnergy"), no more than is left; at none, the character dies.</summary>
+        public int SpendsEnergy { get; init; }
 
         /// <summary>
         /// With <see cref="CompletesAll"/>: the reply hands over whatever of its objectives' items is
@@ -1779,6 +1791,7 @@ namespace Jondo.Unity.World.Content
                             AfterElement = (int)Number(choice, "afterElement"),
                             BeforeElement = (int)Number(choice, "beforeElement"),
                             Marks = (int)Number(choice, "marks"),
+                            Unmarks = Numbers(choice, "unmarks").Select(o => (int)o).ToArray(),
                             MarksBelow = Numbers(choice, "marksBelow").Select(o => (int)o).ToArray(),
                             MarksReached = Numbers(choice, "marksReached").Select(o => (int)o).ToArray(),
                             BuysItem = (int)Number(choice, "buyItem"),
@@ -1848,9 +1861,11 @@ namespace Jondo.Unity.World.Content
                             PhantomPhoenix = Number(choice, "phantom"),
                             Dies = choice.TryGetProperty("dies", out var dies) && dies.ValueKind == JsonValueKind.True,
                             RestoresLife = choice.TryGetProperty("restoresLife", out var restoresLife) && restoresLife.ValueKind == JsonValueKind.True,
+                            RollsGift = choice.TryGetProperty("rolls", out var rolls) && rolls.ValueKind == JsonValueKind.True,
                             Partial = choice.TryGetProperty("partial", out var partial)
                                       && partial.ValueKind == JsonValueKind.True,
                             Forfeits = (int)Number(choice, "forfeits"),
+                            SpendsEnergy = (int)Number(choice, "spendsEnergy"),
                             AlsoGives = Numbers(choice, "alsoGives").Select(o => (int)o).ToArray(),
                             GiftStacks = ReadGiftStacks(choice),
                             AuthoredTrade = ReadQualityTrade(choice),
@@ -2199,8 +2214,10 @@ namespace Jondo.Unity.World.Content
                             if (choice.PhantomPhoenix != 0) writer.WriteNumber("phantom", choice.PhantomPhoenix);
                             if (choice.Dies) writer.WriteBoolean("dies", true);
                             if (choice.RestoresLife) writer.WriteBoolean("restoresLife", true);
+                            if (choice.RollsGift) writer.WriteBoolean("rolls", true);
                             if (choice.Partial) writer.WriteBoolean("partial", true);
                             if (choice.Forfeits != 0) writer.WriteNumber("forfeits", choice.Forfeits);
+                            if (choice.SpendsEnergy != 0) writer.WriteNumber("spendsEnergy", choice.SpendsEnergy);
                             if (choice.AlsoGives.Count > 0)
                             {
                                 writer.WriteStartArray("alsoGives");
@@ -2240,6 +2257,7 @@ namespace Jondo.Unity.World.Content
                             if (choice.Dungeon != 0) writer.WriteNumber("dungeon", choice.Dungeon);
                             WriteIds(writer, "stagings", choice.Stagings);
                             WriteIds(writer, "cells", choice.Cells);
+                            WriteIds(writer, "unmarks", choice.Unmarks);
                             writer.WriteEndObject();
                         }
 
@@ -2459,9 +2477,9 @@ namespace Jondo.Unity.World.Content
             "dreamFavor", "dreamPointsPercent", "duel", "endsMutation", "forfeits", "gives", "givesAlteration",
             "qualityTrade", "giftStacks", "givesCount", "givesKamas", "givesOneOf", "giftWeights", "hand", "hidesNpcs", "holds", "holdsCount", "kothRole", "leaves", "marks",
             "marksBelow", "marksReached", "minLevel", "mutation", "next", "otherwise", "params", "partial",
-            "passage", "phantom", "quest", "random", "rearms", "refused", "reply", "restoresLife", "says", "shop", "showsNpc", "sizeOnMap", "stagings", "walksOff",
+            "passage", "phantom", "quest", "random", "rearms", "refused", "reply", "restoresLife", "rolls", "says", "shop", "showsNpc", "sizeOnMap", "spendsEnergy", "stagings", "walksOff",
             "startsQuest", "startsQuestOneOf", "step", "stillWaiting", "sulks", "swears", "takes", "takesAll", "takesAlterations", "takesCount", "takesStack", "teaches",
-            "teachesEmote", "teachesEmotes", "teleport", "teleportBack", "thenLine", "thenNpc", "title", "trade", "tradeCount", "verdict",
+            "teachesEmote", "teachesEmotes", "teleport", "teleportBack", "thenLine", "thenNpc", "title", "trade", "tradeCount", "unmarks", "verdict",
             "waited"
         };
 
@@ -2500,13 +2518,13 @@ namespace Jondo.Unity.World.Content
         {
             "params", "afterObjectives", "waited", "stillWaiting", "marksBelow", "marksReached", "hand",
             "givesOneOf", "giftWeights", "takesAlterations", "alsoShows", "alsoLeaves", "completesAll", "takesAll",
-            "alsoGives", "giftStacks", "compass", "stagings", "cells", "startsQuestOneOf", "alsoStartsQuests", "teachesEmotes", "hidesNpcs",
+            "alsoGives", "giftStacks", "compass", "stagings", "cells", "unmarks", "startsQuestOneOf", "alsoStartsQuests", "teachesEmotes", "hidesNpcs",
         };
         private static readonly HashSet<string> ChoiceStrings = new(StringComparer.Ordinal) { "criterion", "door" };
         private static readonly HashSet<string> ChoiceBooleans = new(StringComparer.Ordinal)
         {
             "afterQuest", "dreamFavor", "leaves", "shop", "teleportBack", "duel", "verdict",
-            "endsMutation", "dies", "partial", "restoresLife", "walksOff", "takesStack",
+            "endsMutation", "dies", "partial", "restoresLife", "rolls", "walksOff", "takesStack",
         };
         private static readonly HashSet<string> ChoiceNullable = new(StringComparer.Ordinal) { "next", "afterObjective" };
 

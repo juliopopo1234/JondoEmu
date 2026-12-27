@@ -71,9 +71,8 @@ The matching bundled client mods are enabled for that standalone build and still
 manifest/content checks before session credentials are supplied. Without the marker, the normal
 multi-version launcher layout is unchanged.
 
-The local 3.8.2.5 profile sets `juego=experimental` and
-`cliente-3.8.2.5=D:\Games\dofus-Client-3.8.2.5\Dofus.exe`.
-Open `Serveur/Jondo Emulator Launcher.exe` directly; no CMD or PowerShell launch wrapper is needed.
+A 3.8.2.5 profile sets `juego=experimental` and `cliente-3.8.2.5=<path to>\Dofus.exe`.
+Open `Jondo Emulator Launcher.exe` directly; no CMD or PowerShell launch wrapper is needed.
 
 ---
 

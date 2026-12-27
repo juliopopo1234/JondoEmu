@@ -21,6 +21,10 @@ namespace Jondo.Unity.Server
         /// <summary>Server ID used by the world and advertised to the client.</summary>
         public int ServerId { get; set; } = 290;
 
+        /// <summary>Start the isolated Osatopia worlds installed under temporis at the next boot.</summary>
+        public bool EnableTemporisVII { get; set; }
+        public bool EnableTemporisVIII { get; set; }
+
         [JsonIgnore]
         internal int ClientServerId => ServerId > 0
             ? ServerId
@@ -193,6 +197,14 @@ namespace Jondo.Unity.Server
 
         /// <summary>The settings as the files have them now, or the defaults.</summary>
         public static ServerSettings Load() => Load(migrateModFiles: false);
+
+        /// <summary>Those of the other version's server, which this one is not; whoever asks sees to a file that cannot be read.</summary>
+        internal static ServerSettings LoadFrom(string file, string modDirectory)
+        {
+            var settings = File.Exists(file) ? Read(File.ReadAllText(file)) : new ServerSettings();
+            settings.ReadModFiles(modDirectory, Console.WriteLine);
+            return settings;
+        }
 
         internal static void LoadAtStartup() => _current = Load(migrateModFiles: true);
 

@@ -1,0 +1,174 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Protocol.Wire;
+using Jondo.Wakfu.Server.Data;
+
+namespace Jondo.Wakfu.Server.World;
+
+/// <summary>Zaaps, dragos, boats and teleporters: where each leads is in the client's own tables, and the player only says which way.</summary>
+public sealed class Travels(WorldEntry worlds, WalkHandler walks, Scenery scenery, Action<string> log)
+{
+    /// <summary>How far from something a player can still be using it; the client walks up to it first.</summary>
+    private const int Reach = 6;
+
+    private readonly Dictionary<ElementKind, IReadOnlyDictionary<int, Station>> _stations = [];
+
+    /// <summary>What takes money, and things, from a player.</summary>
+    public Func<WakfuConnection, int, Task<bool>>? PayAsync { get; set; }
+    public Func<WakfuConnection, int, int, Task>? TakeAsync { get; set; }
+
+    /// <summary>Told of whoever goes through a teleporter, by its number.</summary>
+    public Func<WakfuConnection, long, Task>? UsedAsync { get; set; }
+    private IReadOnlyDictionary<int, Teleporter> _teleporters = new Dictionary<int, Teleporter>();
+
+    public void UseClient(string folder)
+    {
+        _stations[ElementKind.Zaap] = Station.Zaaps(folder).ToDictionary(station => station.Id);
+        _stations[ElementKind.Drago] = Station.Dragos(folder).ToDictionary(station => station.Id);
+        _stations[ElementKind.Boat] = Station.Boats(folder).ToDictionary(station => station.Id);
+        _teleporters = Teleporter.All(folder);
+    }
+
+    public void AddTo(Dictionary<string, WakfuHandler> handlers)
+    {
+        handlers["TeleporterUseRequest"] = GoThroughAsync;
+        handlers["DungeonDifficultyRequest"] = MakeHarderAsync;
+        handlers["TravelRequest"] = TravelAsync;
+    }
+
+    /// <summary>Whether somebody is at something that takes it elsewhere when it ends.</summary>
+    public Func<WakfuConnection, bool> IsHeld { get; set; } = _ => false;
+
+    /// <summary>Ours: every zaap and every drago is known from the start. Nobody has to learn of the boats.</summary>
+    public Task ArriveAsync(WakfuConnection client) => _stations.Count == 0
+        ? Task.CompletedTask
+        : client.SendAsync(new KnownTravels(new Dictionary<TravelKind, IReadOnlyList<int>>
+        {
+            [TravelKind.Zaap] = [.. _stations[ElementKind.Zaap].Keys],
+            [TravelKind.Drago] = [.. _stations[ElementKind.Drago].Keys],
+        }));
+
+    public static bool CanBeUsed(WorldElement element) => element.Kind switch
+    {
+        ElementKind.Phoenix or ElementKind.Zaap or ElementKind.Drago or ElementKind.Boat or ElementKind.Teleporter or ElementKind.Activable or ElementKind.CraftTable or ElementKind.MarketBoard or ElementKind.EnchantingTable or ElementKind.AccountChest or ElementKind.GuildCounter or ElementKind.GuildChest or ElementKind.NationBoard
+            or ElementKind.ExchangeMachine or ElementKind.BattleEntrance or ElementKind.HavenEntrance or ElementKind.HavenBoard or ElementKind.HavenExit or ElementKind.HavenCollector or ElementKind.ZaapOutOnly or ElementKind.PactBoard or ElementKind.PactAltar or ElementKind.LootChest or ElementKind.StreetLight or ElementKind.Stool
+            or ElementKind.RecycleMachine or ElementKind.PictureBoard or ElementKind.GuildLadder or ElementKind.RewardDisplay or ElementKind.ArtisansBook or ElementKind.RiftEntrance or ElementKind.Stele or ElementKind.RanchChest or ElementKind.RanchDoor or ElementKind.RanchZaap or ElementKind.HavenTeleporter => true,
+        _ => false,
+    };
+
+    internal IEnumerable<(WorldElement Door, TeleporterExit Exit)> Doors(long world)
+    {
+        if (scenery.Elements is { } elements)
+            foreach (var element in elements.Of(world).Values)
+                if (element.Kind == ElementKind.Teleporter && int.TryParse(element.Parameter, out int id) && _teleporters.TryGetValue(id, out var teleporter))
+                    foreach (var exit in teleporter.Exits)
+                        yield return (element, exit);
+    }
+
+    private async Task GoThroughAsync(WakfuConnection client, WireReader body)
+    {
+        TeleporterUseRequest request = TeleporterUseRequest.Read(body);
+        if (IsHeld(client))
+            return;
+        if (AtHand(client, request.ElementId) is not { Kind: ElementKind.Teleporter } element
+            || !int.TryParse(element.Parameter, out int id) || !_teleporters.TryGetValue(id, out Teleporter? teleporter)
+            || teleporter.Exits.FirstOrDefault(exit => exit.Id == request.ExitId) is not { } exit)
+        {
+            log($"character {client.Character?.Id} cannot go through {request.ElementId} by {request.ExitId}");
+            return;
+        }
+
+        if (exit.Item > 0 && (client.Belongings?.Count(exit.Item) ?? 0) < exit.Quantity)
+        {
+            log($"character {client.Character?.Id} has no {exit.Quantity} of item {exit.Item} to go through {request.ElementId}");
+            return;
+        }
+
+        if (exit.Kamas > 0 && PayAsync is { } pay && !await pay(client, exit.Kamas))
+            return;
+        if (exit is { Item: > 0, TakesItem: true } && TakeAsync is { } take)
+            await take(client, exit.Item, exit.Quantity);
+        if (UsedAsync is { } used)
+            await used(client, element.Id);
+        await (exit.World == client.Character!.Place.World || HasWayOut(exit.World)
+            ? LandAsync(client, new Place(exit.World, exit.X, exit.Y, (short)exit.Altitude), request)
+            : StaffCommands.SayAsync(client, Texts.NoWayBack(client.Language)));
+    }
+
+    /// <summary>Whether somebody decides for those it goes with; its client only lets the leader choose.</summary>
+    public Func<WakfuConnection, bool> Leads { get; set; } = _ => true;
+
+    /// <summary>A dungeon is as hard for all those of a party that are in it.</summary>
+    private async Task MakeHarderAsync(WakfuConnection client, WireReader body)
+    {
+        if (client is not { Run: { } run, Character: { } character } || !Leads(client))
+            return;
+        int stasis = DungeonDifficultyRequest.Read(body).Stasis;
+        foreach (WakfuConnection each in worlds.Copies.PartyOf(client))
+            if (each is { Run: { } theirs, Character: { } who } && theirs.Dungeon.Id == run.Dungeon.Id && who.Place.IsWith(character.Place))
+            {
+                each.Run = theirs.Changed(stasis);
+                await each.SendAsync(new DungeonDifficulty(who.Id, each.Run.Sheet));
+            }
+    }
+
+    private Task TravelAsync(WakfuConnection client, WireReader body)
+    {
+        TravelRequest request = TravelRequest.Read(body);
+        if (AtHand(client, request.FromId) is not { } from || !_stations.TryGetValue(from.Kind == ElementKind.ZaapOutOnly ? ElementKind.Zaap : from.Kind, out var stations)
+            || !stations.TryGetValue((int)request.ToId, out Station? to))
+        {
+            log($"character {client.Character?.Id} cannot travel from {request.FromId} to {request.ToId}");
+            return Task.CompletedTask;
+        }
+
+        long world = to.World ?? client.Character!.Place.World;
+        if (scenery.Elements?.Of(world).GetValueOrDefault(to.Id) is not { } station)
+        {
+            log($"there is no {from.Kind} {to.Id} in world {world}");
+            return Task.CompletedTask;
+        }
+
+        return LandAsync(client, new Place(world, to.X, to.Y, station.Altitude));
+    }
+
+    /// <summary>Ours: a few worlds of games and quests only let out by their own rules, so nobody is let in for now.</summary>
+    private bool HasWayOut(long world) => scenery.Elements!.Of(world).Values.Any(element => element.Kind is not (ElementKind.Activable or ElementKind.CraftTable or ElementKind.Phoenix) && Scenery.IsShown(element) && CanBeUsed(element));
+
+    /// <summary>Takes somebody by a teleporter that is somewhere else.</summary>
+    public Task ThroughAsync(WakfuConnection client, int teleporter) => _teleporters.GetValueOrDefault(teleporter)?.Exits.FirstOrDefault() is { } exit
+        ? LandAsync(client, new Place(exit.World, exit.X, exit.Y, (short)exit.Altitude)) : Task.CompletedTask;
+
+    /// <summary>The tables are not always exact about the floor, so it is the nearest one to what they say.</summary>
+    private async Task LandAsync(WakfuConnection client, Place place, TeleporterUseRequest? into = null)
+    {
+        if (walks.Maps is { } maps && !maps.CanStand(place))
+        {
+            if (await Task.Run(() => maps.Nearest(place.World, place.X, place.Y)) is not { } near)
+            {
+                log($"there is nowhere to stand at {place}");
+                return;
+            }
+
+            place = near;
+        }
+
+        log($"character {client.Character!.Id} travels to {place}");
+        await (into is null ? worlds.TravelAsync(client, place)
+            : worlds.TravelAsync(client, place, into.Stasis == 0 ? Stasis.Normal : into.Stasis, into.Competitive));
+    }
+
+    /// <summary>What there is to use around a player besides the things of the map.</summary>
+    public Func<WakfuConnection, IEnumerable<WorldElement>> More { get; set; } = _ => [];
+
+    /// <summary>All there is around a player that it could use.</summary>
+    public IEnumerable<WorldElement> Near(WakfuConnection client) => client.Character is not { Place: var place } || scenery.Elements is not { } elements ? []
+        : elements.Of(place.World).Values.Concat(More(client)).Where(element => Math.Abs(element.X - place.X) <= Reach && Math.Abs(element.Y - place.Y) <= Reach);
+
+    /// <summary>What a player wants to use, if it is there and near.</summary>
+    public WorldElement? AtHand(WakfuConnection client, long id) =>
+        client.Character is { } character
+        && (scenery.Elements?.Of(character.Place.World).GetValueOrDefault(id) ?? More(client).FirstOrDefault(each => each.Id == id)) is { } element
+        && Math.Abs(element.X - character.Place.X) <= Reach && Math.Abs(element.Y - character.Place.Y) <= Reach
+            ? element
+            : null;
+}

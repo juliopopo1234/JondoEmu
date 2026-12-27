@@ -1,0 +1,227 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Protocol.Wire;
+using Jondo.Wakfu.Server.Builds;
+using Jondo.Wakfu.Server.Characters;
+using Jondo.Wakfu.Server.Data;
+using Jondo.Wakfu.Server.Items;
+using Jondo.Wakfu.Server.Pets;
+using Jondo.Wakfu.Server.Quests;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Server;
+
+/// <summary>Puts a chosen character in its world, and fills the world once the client has loaded it.</summary>
+public sealed class WorldEntry(IWakfuCharacters characters, ItemHandler items, QuestHandler quests, Population population, Scenery scenery, Action<string> log)
+{
+    /// <summary>The spells of the breeds; none without a client's folder to take them from.</summary>
+    public Fights.Challengers? Challengers { get; set; }
+    public SpellBook? Spells { get; set; }
+
+    public WorldCopies Copies { get; } = new();
+
+    /// <summary>What the operator of the server has changed, as it stands now.</summary>
+    public Func<WakfuRules> Rules { get; set; } = () => new WakfuRules();
+
+    /// <summary>The haven bag of a character, and where it comes back to when it left the game in one.</summary>
+    public Func<WakfuCharacter, OutfitSheet> OutfitOf { get; set; } = _ => OutfitSheet.None;
+    public Func<WakfuCharacter, HavenBagSheet?> HavenBagOf { get; set; } = _ => null;
+    public Func<WakfuCharacter, Gobgobs.Gobgob?> GobgobOf { get; set; } = _ => null;
+    public Func<long, int> PhoenixOf { get; set; } = _ => -1;
+    public Func<long, IReadOnlyDictionary<int, Shortcut>> ShortcutsOf { get; set; } = _ => new Dictionary<int, Shortcut>();
+    public Func<long, bool> LearnsFaster { get; set; } = _ => true;
+    public Func<WakfuCharacter, Place> Back { get; set; } = character => character.Place;
+
+    /// <summary>Where a character still is, when a fight has kept its place while its player was away; null when none has.</summary>
+    public Func<WakfuConnection, WakfuCharacter, Task<Place?>> Kept { get; set; } = (_, _) => Task.FromResult<Place?>(null);
+
+    /// <summary>What it has to leave when it goes somewhere else at once.</summary>
+    public Func<WakfuConnection, Task> Leaving { get; set; } = _ => Task.CompletedTask;
+
+    /// <summary>What somebody is in the government of its nation; 0 for nothing.</summary>
+    public Func<WakfuCharacter, long> RankOf { get; set; } = _ => 0;
+
+    /// <summary>What its client has to know of the world it goes to before it is there.</summary>
+    public Func<WakfuConnection, Place, Task> Coming { get; set; } = (_, _) => Task.CompletedTask;
+
+    /// <summary>What its client has to forget of the world it leaves.</summary>
+    public Func<WakfuConnection, Task> Parting { get; set; } = _ => Task.CompletedTask;
+
+    /// <summary>Who looks after the territories of a world.</summary>
+    public Func<long, IReadOnlyList<ProtectorSheet>> ProtectorsIn { get; set; } = _ => [];
+
+    /// <summary>What a character has done for each nation.</summary>
+    public Func<long, IReadOnlyDictionary<int, int>> ScoresOf { get; set; } = _ => new Dictionary<int, int>();
+
+    /// <summary>What the client has to know before it hears of the character.</summary>
+    public Func<WakfuConnection, Task> Before { get; set; } = _ => Task.CompletedTask;
+
+    /// <summary>Whoever has something to show to a player whose world has just loaded.</summary>
+    public List<Func<WakfuConnection, Task>> Arrivals { get; } = [];
+
+    public void AddTo(Dictionary<string, WakfuHandler> handlers)
+    {
+        handlers["PlayerLanguage"] = LoadedAsync;
+        handlers["InstanceLoaded"] = (_, _) => Task.CompletedTask;
+    }
+
+    /// <summary>The time the client goes by. It works out by itself what is of the season, so it has to be the same as here.</summary>
+    internal static WorldClock ClockOf(WakfuCalendar held) => new(new DateTimeOffset(YearOfEvents.At(DateTime.UtcNow, held), TimeSpan.Zero));
+
+    /// <summary>What the operator says to everybody, once each time they come to play.</summary>
+    public async Task WelcomeAsync(WakfuConnection client)
+    {
+        if (client.IsWelcome || client.Character is null)
+            return;
+        client.IsWelcome = true;
+        if (Rules().WelcomeMessage is { Length: > 0 } words)
+            await StaffCommands.SayAsync(client, words);
+    }
+
+    public async Task EnterAsync(WakfuConnection client, WakfuCharacter character)
+    {
+        client.IsWelcome = false;
+        if (character.IsNew)
+        {
+            character = character with { IsNew = false };
+            characters.Save(character);
+            items.Endow(character.AccountId, Rules().StartingKamas);
+        }
+
+        Place? kept = await Kept(client, character);
+        client.Character = character = character with { Place = kept ?? Copies.Into(client, character.Id, Back(character), null) };
+        client.Belongings = items.Of(character);
+        CharacterBuilds builds = client.Builds = items.BuildsOf(character, client.Belongings);
+        client.Outfit = OutfitOf(character);
+        client.Rides = false;
+        CharacterSheet sheet = Complete(character, client.Belongings, builds) with { Quests = quests.Open(client, character.Id), Scores = ScoresOf(character.Id), Rank = RankOf(character) };
+        sheet = sheet with { Pet = PetHandler.Of(client).Pet?.Pet, Mount = PetHandler.Of(client).Mount?.Pet };
+        await client.SendAsync(ClockOf(Rules().Calendar));
+        await client.SendAsync(new AccountKamas(items.Kamas(character.AccountId)));
+        await Before(client);
+        await items.SendOutfitsAsync(client, [character]);
+        await client.SendAsync(InformationOf(sheet, builds) with { ReservedIds = items.NewUids() });
+        if (kept is null)
+            client.Run = DungeonRun.Into(population.Monsters?.Dungeons?.Of(character.Place.World), LevelOf(character), Data.Stasis.Normal, competitive: false);
+        await client.SendAsync(new EnterWorld(sheet.ForItsPosition()) { Difficulty = client.Run?.Sheet ?? new(), Protectors = ProtectorsIn(character.Place.World) });
+        log($"character {character.Id} goes into world {character.Place.World}");
+    }
+
+    /// <summary>A character with all that it carries, wears and knows.</summary>
+    private CharacterSheet Complete(WakfuCharacter character, Belongings? belongings, CharacterBuilds builds)
+    {
+        CharacterSheet sheet = SheetOf(character) with { Bags = belongings?.Sheets ?? [], QuestItems = belongings?.QuestItems ?? new Dictionary<int, int>(), Worn = builds.Seen, Outfit = OutfitOf(character), HavenBag = HavenBagOf(character), Gobgob = GobgobOf(character)?.Sheet, Phoenix = PhoenixOf(character.Id), Shortcuts = ShortcutsOf(character.Id), LearnsFaster = LearnsFaster(character.Id), Lineage = LineageOf(character, builds, quests.LogOf(character.Id)) };
+        if (Challengers is { } challengers)
+            sheet = sheet with { Health = challengers.HealthOf(character, builds) };
+        return Spells is { } book ? sheet with { Spells = SpellDeck.Of(book, character.Breed, LevelOf(character), builds.All) } : sheet;
+    }
+
+    /// <summary>The dragons of a Bellaphone, for its player; the others only need the one it follows.</summary>
+    internal static LineageSheet? LineageOf(WakfuCharacter character, CharacterBuilds? builds, QuestLog? log = null) => character.Breed != Data.Lineage.Breed ? null
+        : new LineageSheet(log is null ? new Dictionary<int, int>() : Enumerable.Range(1, Dragons).ToDictionary(each => each, each => PlayerQuestions.LineageLevel(log, each)), builds?.Current.Mechanic ?? 0);
+
+    private const int Dragons = 6;
+
+    private static CharacterInformation InformationOf(CharacterSheet sheet, CharacterBuilds builds) =>
+        new(sheet.ForItsPlayer()) { Builds = builds.Sheets, Aptitudes = builds.Aptitudes };
+
+    /// <summary>Tells a player all about another of its characters, that comes to play beside the one it is with.</summary>
+    public async Task ShowHeroAsync(WakfuConnection client, WakfuCharacter hero)
+    {
+        Belongings? belongings = items.Of(hero);
+        CharacterBuilds builds = items.BuildsOf(hero, belongings);
+        await items.SendOutfitsAsync(client, [hero]);
+        CharacterSheet sheet = Complete(hero with { Place = client.Character!.Place }, belongings, builds) with { Quests = quests.SheetOf(hero.Id), Scores = ScoresOf(hero.Id) };
+        sheet = sheet with { Pet = PetHandler.Of(builds).Pet?.Pet, Mount = PetHandler.Of(builds).Mount?.Pet };
+        await client.SendAsync(new HeroInformation(InformationOf(sheet, builds)));
+    }
+
+    /// <summary>Takes out all that is of another character of a player.</summary>
+    /// <returns>What makes the player be that one.</returns>
+    public Action Becoming(WakfuConnection client, WakfuCharacter hero, GuildMark guild)
+    {
+        Belongings? belongings = items.Of(hero);
+        CharacterBuilds builds = items.BuildsOf(hero, belongings);
+        OutfitSheet outfit = OutfitOf(hero);
+        QuestLog done = quests.LogOf(hero.Id);
+        return () =>
+        {
+            (client.Character, client.Belongings, client.Builds, client.Quests, client.Outfit, client.Guild) = (hero, belongings, builds, done, outfit, guild);
+            (client.Rides, client.Emote, client.Rests, client.Strength, client.TalksTo) = (false, null, false, 100, default);
+            client.Walk = [];
+        };
+    }
+
+    /// <summary>Takes a character somewhere else at once: across its own world, or into another one.</summary>
+    /// <param name="stasis">How hard it wants the dungeon it goes into.</param>
+    /// <param name="competitive">Whether it wants it at its own level.</param>
+    public async Task TravelAsync(WakfuConnection client, Place place, int stasis = Data.Stasis.Normal, bool competitive = false)
+    {
+        if (client.Character is not { } character)
+            return;
+        place = Copies.Into(client, character.Id, place, character.Place);
+        bool sameWorld = character.Place.IsWith(place);
+        await Leaving(client);
+        if (!sameWorld)
+        {
+            await Parting(client);
+            await population.LeaveAsync(client, stays: true);
+            await client.SendAsync(new WorldLeft());
+            await Coming(client, place);
+        }
+
+        client.Walk = [];
+        client.Character = character = character with { Place = place };
+        characters.Save(character);
+        if (sameWorld)
+        {
+            var jump = new ActorTeleport(character.Id, place.X, place.Y, place.Altitude);
+            await client.SendAsync(jump);
+            await population.MoveAsync(client, jump);
+            await scenery.JumpAsync(client);
+        }
+        else
+        {
+            DungeonRun? own = DungeonRun.Into(population.Monsters?.Dungeons?.Of(place.World), LevelOf(character), stasis, competitive);
+            // Whoever comes after its party plays the dungeon as they have it.
+            client.Run = own is not null && Copies.PartyOf(client).Where(each => each != client && each.Character?.Place.IsWith(place) == true)
+                .Select(each => each.Run).FirstOrDefault(run => run?.Dungeon.Id == own.Dungeon.Id) is { } theirs
+                ? theirs with { Competitive = theirs.Competitive && LevelOf(character) <= own.Dungeon.HighestLevel } : own;
+            await client.SendAsync(new EnterWorld(SheetOf(character).ForItsPosition()) { Difficulty = client.Run?.Sheet ?? new(), Protectors = ProtectorsIn(character.Place.World) });
+        }
+    }
+
+    private static int LevelOf(WakfuCharacter character) => Experience.LevelAt(character.Experience);
+
+    public static CharacterSheet SheetOf(WakfuCharacter character) =>
+        new(character.Id, character.AccountId, character.Name, character.Breed, character.Appearance)
+        {
+            Experience = character.Experience,
+            Nation = character.Nation,
+            World = character.Place.World,
+            X = character.Place.X,
+            Y = character.Place.Y,
+            Altitude = character.Place.Altitude,
+            Direction = character.Direction,
+            Health = CharacterSheet.HealthAt(Experience.LevelAt(character.Experience)),
+            Index = character.Order,
+            IsNew = character.IsNew,
+        };
+
+    /// <summary>
+    /// The language is the last thing the client says of every world it loads, so it is also the word that it is
+    /// ready. The message made for that comes only from a character that already existed, not from one just made.
+    /// </summary>
+    private async Task LoadedAsync(WakfuConnection client, WireReader body)
+    {
+        client.Language = PlayerLanguage.Read(body).Code;
+        if (client.Character is not { } character)
+            return;
+
+        await client.SendAsync(new ActorSpawnPhase(true));
+        await population.EnterAsync(client);
+        foreach (Func<WakfuConnection, Task> arrive in Arrivals)
+            await arrive(client);
+        await client.SendAsync(new ActorSpawnPhase(false));
+        log($"character {character.Id} has loaded world {character.Place.World}");
+    }
+}

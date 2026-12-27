@@ -21,7 +21,11 @@ internal sealed class Dofus2Connection
         _tag = tag;
         Remote = client.Client.RemoteEndPoint?.ToString() ?? "?";
         LocalIp = (client.Client.LocalEndPoint as System.Net.IPEndPoint)?.Address.MapToIPv4().ToString() ?? "127.0.0.1";
+        Simulated = Dofus2Bots.IsExpected(client.Client.RemoteEndPoint);
     }
+
+    /// <summary>The other end is one of the players the server plays by itself: it is nobody's client, and nothing of it is logged.</summary>
+    public bool Simulated { get; }
 
     /// <summary>The address the client reached us on; the game server is announced on the same one.</summary>
     public string LocalIp { get; }
@@ -38,6 +42,9 @@ internal sealed class Dofus2Connection
     public string Language { get; set; } = "es";
     public long CharacterId { get; set; }
     public Dofus2Player? Player { get; set; }
+    /// <summary>The character the client was sent back in with, its fight not being over.</summary>
+    public long ForcedCharacter { get; set; }
+    public bool GiftsOffered { get; set; }
     public bool Closed { get; private set; }
 
     /// <summary>How many messages went out so far: tells whether handling a request answered it.</summary>
@@ -55,7 +62,7 @@ internal sealed class Dofus2Connection
                 var frame = MessageFraming.Pack(message);
                 await _stream.WriteAsync(frame);
                 Interlocked.Increment(ref _sent);
-                Dofus2Log.Out(_tag, message, frame.Length);
+                if (!Simulated) Dofus2Log.Out(_tag, message, frame.Length);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
@@ -98,6 +105,8 @@ internal sealed class Dofus2Connection
                 }
                 foreach (var (id, body) in frames)
                 {
+                    // Closed by what came before (another login of the account): its player has been saved and is gone.
+                    if (Closed) break;
                     NetworkMessage? message;
                     try
                     {
@@ -113,7 +122,7 @@ internal sealed class Dofus2Connection
                         Dofus2Log.Warn(_tag, $"unknown message id {id} ({body.Length} bytes)");
                         continue;
                     }
-                    Dofus2Log.In(_tag, message, body.Length);
+                    if (!Simulated) Dofus2Log.In(_tag, message, body.Length);
                     try
                     {
                         await handle(this, message);
@@ -159,6 +168,12 @@ internal static class Dofus2Log
     public static void Warn(string tag, string text)
     {
         WarningSink?.Invoke($"[2.x {tag}] {text}");
+        // The window hears nothing of the simulated players: what goes wrong with them is in their own journal.
+        if (ConsoleLogBuffer.Quiet)
+        {
+            Dofus2Bots.Journal($"[{tag}] {text}");
+            return;
+        }
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine($"[2.x {tag}] {text}");
         Console.ResetColor();
@@ -201,6 +216,7 @@ internal sealed class Dofus2Listener(string tag, int port,
                 var connection = new Dofus2Connection(client, tag);
                 _ = Task.Run(async () =>
                 {
+                    if (connection.Simulated) ConsoleLogBuffer.QuietFromHere();
                     try
                     {
                         await onConnect(connection);

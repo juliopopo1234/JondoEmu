@@ -736,7 +736,21 @@ namespace Jondo.Unity.Server.Managers
 
             // A pet comes into the world at level 0, and grows (Pets).
             if (Pets.IsPet(gid)) effects = Forgemagic.Serialize(Pets.Fresh(gid));
+            return await GrantWithEffectsAsync(session, gid, quantity, effects);
+        }
 
+        /// <summary>One piece at a fresh roll, using the same storage, cache and inventory events as other gifts.</summary>
+        internal static async Task<bool> GiveRolledAsync(GameSession session, int gid)
+        {
+            var template = Forgemagic.TemplateOf(gid);
+            if (template == null) return false;
+            string effects = Forgemagic.Serialize(Forgemagic.Roll(template, Random.Shared));
+            return await GrantWithEffectsAsync(session, gid, 1, effects) != null;
+        }
+
+        private static async Task<HavenBagStore.StoredItem?> GrantWithEffectsAsync(GameSession session,
+            int gid, int quantity, string effects)
+        {
             // Onto the bag's stack of the same thing, as the loot goes (DatabaseManager.AddItemsToInventory):
             // six Tamiter larvae caught one by one are one stack of six, told to the client as its
             // new total (ivj, the client adds an iua's quantity to a stack it already shows). Not a
@@ -785,6 +799,7 @@ namespace Jondo.Unity.Server.Managers
                 await session.SendAsync(new Game.ObjectAddedEvent(Game.ObjectOrigin.OriginUndefined,
                     InventoryMessages.FromCatalogue.InventoryItem(item, session.State.Language)));
             Arrived(session, gid);
+            await BoundItems.PutOnAsync(session, uid, gid);
             return granted;
         }
 
@@ -1056,14 +1071,15 @@ namespace Jondo.Unity.Server.Managers
             return true;
         }
 
-        // A whole stack disappears; a reduced stack is sent again with its new quantity.
+        // A whole stack disappears; a reduced stack gets its new quantity, the way every other handler
+        // reports a stack that shrinks. An «object added» for a uid the client already holds is not read
+        // as a change of quantity.
         private static Task NotifyTakenAsync(GameSession session, long uid)
         {
             if (!session.State.EquipmentItems.ContainsKey(uid))
-                return session.SendAsync(new Game.ObjectDeletedEvent(checked((int)uid)));
+                return session.SendAsync(InventoryMessages.StackRemaining(uid, 0));
             var rest = HavenBagStore.FromInventory(session.CharacterId, uid);
-            return rest == null ? Task.CompletedTask : session.SendAsync(new Game.ObjectAddedEvent(
-                Game.ObjectOrigin.OriginUndefined, InventoryMessages.FromCatalogue.StoredItem(rest)));
+            return rest == null ? Task.CompletedTask : session.SendAsync(InventoryMessages.StackRemaining(uid, rest.Quantity));
         }
 
         /// <summary>Check the full count before taking any items, then notify the owner for each stack.</summary>
@@ -1077,6 +1093,7 @@ namespace Jondo.Unity.Server.Managers
 
             // A copy, because the loop removes from the dictionary it would otherwise be walking.
             var stacks = All(session).ToList();
+            bool worn = false;
             foreach (var item in stacks)
             {
                 if (left <= 0) break;
@@ -1086,9 +1103,19 @@ namespace Jondo.Unity.Server.Managers
                 if (!DatabaseManager.DestroyCharacterItem(characterId, item.Uid, taking)) return false;
                 Remove(session, item.Uid, taking);
                 left -= taking;
+                // One taken off the body: what it gave leaves the sheet with it.
+                if (IsWorn(item.Position) && ByUid(session, item.Uid) == null)
+                {
+                    RememberWorn(session, item.Uid, Bag, (string?)null);
+                    worn = true;
+                }
                 await NotifyTakenAsync(session, item.Uid);
             }
+            if (worn) await CharacteristicsMessages.Live.SendAsync(session);
 
+            // The client redraws its bag on the weight, as after every other removal. An invisible
+            // item leaves without a word: the client never had it.
+            if (left == 0 && !InvisibleItems.Conceal(template, 0)) await InventoryMessages.WeighAsync(session);
             return left == 0;
         }
     }

@@ -1,0 +1,101 @@
+{
+  "about": "Ours: the secondary stories. Places are checked by going there, dungeons by being completed, and the client's films close what its scripts close.",
+  "npcs": [
+    {"name": "Nao, on the beach", "kind": 5407, "world": 1358, "x": -74, "y": 18, "altitude": -51, "direction": 3, "dialog": 5541},
+    {"name": "Unknown Ghost, at the west entrance of the cemetery", "kind": 5092, "world": 1252, "x": 30, "y": -186, "altitude": -60, "direction": 3, "dialog": 0, "dialogs": [4687, 4676, 4682]},
+    {"name": "Lela, in her tower", "kind": 5481, "world": 1389, "x": 85, "y": 13, "altitude": 0, "direction": 3, "dialog": 0}
+  ],
+  "deeds": {
+    "11545": {"fight": 5053, "with": [5054, 5055], "won": {"goals": [9667]}},
+    "11535": {"takes": {"24029": 500, "27050": 30, "27051": 5}},
+    "12938": {"quests": [5046]},
+    "12061": {"goals": [9993]},
+    "13016": {"goals": [10412]},
+    "13018": {"goals": [10416]},
+    "13109": {"goals": [10528]},
+    "13134": {"goals": [10511]}
+  },
+  "starts": {
+    "11475": 4672,
+    "12402": 4962
+  },
+  "welcomes": [
+    {"world": 1264, "until": 9824, "deed": {"when": "IsAchievementRunning(4722) and GetRealLevel() >= 81 and not IsAchievementObjectiveComplete(9824)", "goals": [9824]}}
+  ],
+  "snares": [
+    {"world": 1359, "x": 65, "y": -97, "reach": 300, "arriving": true, "when": "IsAchievementRunning(5052) and IsAchievementObjectiveComplete(10417) and not IsAchievementObjectiveComplete(10418)", "deed": {"goals": [10418]}},
+    {"world": 1358, "x": -34, "y": 133, "reach": 4, "when": "IsAchievementRunning(5045) and IsAchievementObjectiveComplete(10422) and not IsAchievementObjectiveComplete(10389)", "deed": {"fight": 5374, "with": [5373, 5375, 5373], "won": {"goals": [10389]}}},
+    {"world": 527, "x": -134, "y": 43, "reach": 5, "when": "IsAchievementRunning(2145) and not IsAchievementObjectiveComplete(4250)", "deed": {"fight": 3284, "won": {"goals": [4250]}}},
+    {"world": 1264, "x": -42, "y": -114, "reach": 3, "when": "IsAchievementRunning(4721) and IsAchievementObjectiveComplete(9811) and not IsAchievementObjectiveComplete(9812)", "deed": {"scene": [2406, 20747], "cast": [1386], "then": {"goals": [9812]}}},
+    {"world": 461, "x": 20, "y": -74, "reach": 4, "when": "IsAchievementRunning(5125) and IsAchievementObjectiveComplete(10536) and not IsAchievementObjectiveComplete(10537)", "deed": {"scene": [1472, 11463], "then": {"goals": [10537]}}, "arriving": true}
+  ],
+  "goals": {
+    "10383": {},
+    "10382": {"kill": [5373, 5374, 5375], "times": 10},
+    "9658": {"reach": 5},
+    "9659": {"reach": 5},
+    "9661": {"reach": 5},
+    "9809": {"world": 1264},
+    "9812": {},
+    "9824": {},
+    "9993": {},
+    "10262": {"world": 1352},
+    "10271": {"world": 1353},
+    "10273": {"use": [33243]},
+    "10274": {"dungeon": 179},
+    "10408": {"kill": [5388]},
+    "10412": {},
+    "10416": {},
+    "10417": {"dungeon": 185},
+    "10462": {"world": 1360},
+    "10464": {"quest": 5046},
+    "10465": {"quest": 5052},
+    "10466": {"quest": 5050},
+    "10511": {},
+    "10528": {},
+    "10560": {"talk": [5481]},
+    "10562": {"talk": [5481]},
+    "10424": {"use": [33807, 33808, 33809]},
+    "11321": {"world": 1416}
+  },
+  "replies": {
+    "11473": 4649,
+    "12917": 5539,
+    "12911": 5545,
+    "13227": 5738,
+    "13149": 5664,
+    "13114": 5663,
+    "13113": 5662,
+    "13112": 5661,
+    "13111": 5660,
+    "13110": 5659,
+    "13117": 5658,
+    "13130": 0,
+    "13046": 5607,
+    "13045": 5606,
+    "13036": 5605
+  },
+  "ends": {
+    "13132": 10518,
+    "13131": 10427,
+    "11536": 0,
+    "11535": 9663,
+    "11473": 0,
+    "13160": 10538,
+    "13158": 0,
+    "13157": 10535,
+    "13154": 0,
+    "12934": 10383,
+    "12938": 10390,
+    "12922": 0,
+    "12936": 0,
+    "12903": 0,
+    "11022": 0,
+    "13130": 10510,
+    "13235": 10553
+  },
+  "touches": [
+    {"element": 33181, "when": "IsAchievementRunning(4963) and IsAchievementObjectiveComplete(10219) and not IsAchievementObjectiveComplete(10220)", "deed": {"fight": 5284, "won": {"goals": [10220]}}},
+    {"element": 33180, "when": "IsAchievementRunning(4963) and IsAchievementObjectiveComplete(10218) and not IsAchievementObjectiveComplete(10219)", "deed": {"fight": 5284, "won": {"goals": [10219]}}}
+  ]
+}

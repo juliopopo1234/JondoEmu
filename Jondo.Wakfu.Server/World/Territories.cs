@@ -1,0 +1,97 @@
+using Jondo.Wakfu.Server.Data;
+
+namespace Jondo.Wakfu.Server.World;
+
+/// <summary>
+/// Who lives in each territory of the worlds. The client's list of worlds says how far it goes and what lives and grows
+/// there; its protector, where it stands and how many of each family it wants.
+/// </summary>
+public sealed class Territories
+{
+    /// <summary>How many monsters go together on average, for as many as a protector wants to become groups.</summary>
+    private const int Together = 3;
+
+    /// <summary>The levels from which groups are of three and of four at most.</summary>
+    private const int OfThree = 10, OfFour = 30;
+
+    /// <summary>Whoever is this much above the lowest of its family is another boss of its dungeon.</summary>
+    private const int SameKindOfLevel = 12;
+
+    private readonly WorldMaps _maps;
+    private readonly ILookup<int, Monster> _families;
+    private readonly HashSet<int> _bosses;
+    private readonly ILookup<int, Dungeon> _dungeons;
+    private readonly ILookup<long, (Territory Land, Protector Protector)> _byWorld;
+
+    public Territories(string clientFolder, WorldMaps maps, IReadOnlyDictionary<int, Monster> kinds, Dungeons dungeons)
+    {
+        _maps = maps;
+        _families = kinds.Values.ToLookup(kind => kind.Family);
+        _bosses = [.. dungeons.All.Select(dungeons.BossOf)];
+        _dungeons = dungeons.All.SelectMany(dungeon => dungeon.Monsters.Where(kinds.ContainsKey).Select(kind => (kinds[kind].Family, dungeon)))
+            .Distinct().ToLookup(each => each.Family, each => each.dungeon);
+        Dictionary<int, Territory> lands = Territory.All(clientFolder).Where(land => land.Families.Count > 0 && maps.Exists(land.World)).DistinctBy(land => land.Id).ToDictionary(land => land.Id);
+        _byWorld = Protector.All(clientFolder).Where(each => each.Monsters.Count > 0 && lands.ContainsKey(each.Zone))
+            .GroupBy(each => each.Zone).Select(same => same.MaxBy(each => each.Id)!)
+            .ToLookup(each => lands[each.Zone].World, each => (lands[each.Zone], each));
+    }
+
+    public IEnumerable<long> Worlds => _byWorld.Select(world => world.Key);
+
+    /// <summary>All the protectors that stand in some world.</summary>
+    public IEnumerable<(long World, Protector Protector)> All => _byWorld.SelectMany(world => world.Select(each => (world.Key, each.Protector)));
+
+    /// <summary>The territories of a world: their protectors, and what of its ground is theirs.</summary>
+    public IReadOnlyList<(Protector Protector, IReadOnlyList<Place> Ground)> Of(long world) =>
+        [.. _byWorld[world].Select(each => (each.Protector, (IReadOnlyList<Place>)[.. _maps.BlocksOf(world).Values.Where(block => each.Land.Squares.Contains((SquareOf(block.X), SquareOf(block.Y)))).SelectMany(block => Cells(world, block))]))];
+
+    /// <summary>What the client says of the territory of a protector.</summary>
+    public Territory LandOf(Protector protector) => _byWorld.SelectMany(world => world).First(each => each.Protector.Id == protector.Id).Land;
+
+    /// <summary>Whose the ground is that somebody stands on; null when it is nobody's.</summary>
+    public Protector? At(Place place) => place.Copy != 0 ? null
+        : _byWorld[place.World].FirstOrDefault(each => each.Land.Has(place)).Protector;
+
+    public IReadOnlyList<MonsterArea> AreasOf(long world) =>
+    [
+        .. Of(world).Where(territory => territory.Ground.Count > 0).SelectMany(territory => territory.Protector.Monsters.Select(wanted =>
+        {
+            Monster[] kinds = KindsOf(wanted.Family);
+            int most = kinds.Length == 0 ? 0 : kinds.Min(kind => kind.MinLevel) switch { < OfThree => 2, < OfFour => 3, _ => 4 };
+            int groups = Math.Max(wanted.Fewest, wanted.Most / 2) / Together;
+            return new MonsterArea(world, territory.Protector.X, territory.Protector.Y, 0, kinds.Length == 0 ? 0 : groups, [.. kinds.Select(kind => kind.Id)])
+            {
+                Name = $"Territory {territory.Protector.Id}, family {wanted.Family}", Smallest = most > 2 ? 2 : 1, Biggest = most, Ground = territory.Ground,
+            };
+        }).Where(area => area.Groups > 0)),
+    ];
+
+    /// <summary>Those that go with one: the usual ones of its family.</summary>
+    public IReadOnlyList<int> With(int kind) => _families.FirstOrDefault(family => family.Any(each => each.Id == kind)) is { } own ? [.. KindsOf(own.Key).Select(each => each.Id)] : [];
+
+    /// <summary>The usual ones of a family: those of its dungeon but the boss, or whoever can be fought when it has none.</summary>
+    internal Monster[] KindsOf(int family)
+    {
+        HashSet<int> usual = [.. _dungeons[family].Where(dungeon => dungeon.Rooms > 0).SelectMany(dungeon => dungeon.Monsters)];
+        Monster[] kinds = [.. _families[family].Where(kind => usual.Contains(kind.Id) && !_bosses.Contains(kind.Id) && kind.CanBeAttacked)];
+        if (kinds.Length > 0)
+            return [.. kinds.Where(kind => kind.MinLevel <= kinds.Min(each => each.MinLevel) + SameKindOfLevel)];
+        Monster[] able = [.. _families[family].Where(kind => kind.CanBeAttacked && kind.Spells.Count > 0 && kind.MaxLevel > kind.MinLevel)];
+        if (able.Length == 0) // some families have a single level each
+            able = [.. _families[family].Where(kind => kind.CanBeAttacked && kind.Spells.Count > 0)];
+        if (able.Length == 0)
+            return [];
+        return [.. able.Where(kind => kind.MinLevel <= able.Min(each => each.MaxLevel))];
+    }
+
+    private static int SquareOf(int cell) => (int)Math.Floor(cell / (double)MapBlock.Side);
+
+    private static IEnumerable<Place> Cells(long world, MapBlock block)
+    {
+        for (int x = block.X; x < block.X + MapBlock.Side; x++)
+            for (int y = block.Y; y < block.Y + MapBlock.Side; y++)
+                foreach (Ground ground in block.At(x, y))
+                    if (ground.Walkable)
+                        yield return new Place(world, x, y, ground.Altitude);
+    }
+}

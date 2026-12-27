@@ -313,6 +313,11 @@ namespace Jondo.Unity.Server.Handlers
             {
                 await session.SendAsync(new Game.NpcDialogCreationEvent(mapId, checked((int)npc.ContextualId)));
                 var (question, replies, texts) = AlmanaxOfferingHandler.Opening();
+                // Keep the daily offering and expose the written quest branch alongside it.
+                if (question == AlmanaxOfferingHandler.Welcome &&
+                    NpcDialogues.For(npc.NpcId, mapId)?.Line(question)?.Choice(51739, c => SeLeOfrece(session, c)) is { } meridia
+                    && SeLeOfrece(session, meridia))
+                    replies = replies.Append(51739L).ToArray();
                 SessionContext.State.OpenDialogueNpcId = npc.NpcId;
                 SessionContext.State.OpenDialogueMapId = mapId;
                 SessionContext.State.OpenDialogueMessage = question;
@@ -406,8 +411,9 @@ namespace Jondo.Unity.Server.Handlers
             if (exits.Length > 0 && !LeadsTo(escrito, pregunta, respuestas, exits)) respuestas = respuestas.Prepend(exits[0]).ToArray();
 
             long resume = DungeonHandler.ResumeReply(npc.NpcId, mapId, session.CharacterId);
-            // Not from a keeper who only says to come closer: he opens nothing from there.
-            bool farOff = escrito?.OpensADoor == true && respuestas.Length == 0;
+            // Not from a keeper who only says to come closer: he opens nothing from there. One whose line
+            // has the door but nobody can open it -- no key, no keyring -- still resumes the run.
+            bool farOff = respuestas.Length == 0 && DungeonHandler.OnlySaysToComeCloser(escrito, primera);
             if (resume != 0 && !farOff && !respuestas.Contains(resume)) respuestas = respuestas.Append(resume).ToArray();
 
             // And a jailer takes the criminals carried and sells the news of those still out.
@@ -1011,9 +1017,13 @@ namespace Jondo.Unity.Server.Handlers
         /// </summary>
         internal static DialogueLine? OpeningFor(Jondo.Unity.World.Content.NpcDialogue escrito)
         {
-            // An NPC still sulking at a wrong reply says so and nothing more (NpcSulks).
+            // An NPC still sulking at a wrong reply says so, with whatever the tree lets answer to it:
+            // the guard of the shrine offers a sacrifice there (NpcSulks). Not the reply that began the
+            // sulk, which on Rimanda's line would only begin it again.
             if (escrito.SulkLine != 0 && Managers.NpcSulks.Sulking(SessionContext.State.CharacterId, escrito.NpcId))
-                return new DialogueLine { Message = escrito.SulkLine };
+                return escrito.Line(escrito.SulkLine) is { } sulking
+                    ? sulking.WithChoices([.. sulking.Choices.Where(choice => choice.Sulks == 0)])
+                    : new DialogueLine { Message = escrito.SulkLine };
 
             return OpeningsFor(escrito).Select(one => one.Line).FirstOrDefault() ?? escrito.First();
         }
@@ -1235,6 +1245,9 @@ namespace Jondo.Unity.Server.Handlers
                 .Any(other => other.State.CharacterId != session.State.CharacterId &&
                     !other.State.IsInFight && other.State.CellId == choice.OtherPlayerCell))
                 return "another player must stand on cell " + choice.OtherPlayerCell;
+            if (Managers.OsatopiaSeason.RequiresDailyReward(choice.StartsQuest, choice.Quest, choice.Completes)
+                && Managers.OsatopiaSeason.Enabled && Managers.OsatopiaSeason.DailyReward() == 0)
+                return "no scheduled Osatopia reward";
             if (!VulkaniaWager.Available(session, choice)) return "Vulkania wager";
             if (npcId == VulkaniaShells.Thomas && !VulkaniaShells.Available(session, choice))
                 return "shell collection unavailable";
@@ -1514,7 +1527,10 @@ namespace Jondo.Unity.Server.Handlers
             }
             foreach (var (item, count) in items)
             {
-                if (!await Managers.QuestFollowers.GiveAsync(session.Stream, item, count))
+                bool given = choice.RollsGift && count == 1
+                    ? await Managers.Equipment.GiveRolledAsync(session, item)
+                    : await Managers.QuestFollowers.GiveAsync(session.Stream, item, count);
+                if (!given)
                 {
                     Console.WriteLine($"[NPC] Reply {choice.Reply} could not hand over {count}x{item}.");
                     continue;
@@ -1528,7 +1544,7 @@ namespace Jondo.Unity.Server.Handlers
             var effects = QuestReplyEffects.None;
             if (choice.BuysItem != 0 || choice.BuysPrice != 0) effects |= QuestReplyEffects.Purchase;
             if (choice.Takes != 0 || choice.TakesAll.Count != 0 || choice.QualityTrade != null) effects |= QuestReplyEffects.RemovesItems;
-            if (choice.Marks != 0) effects |= QuestReplyEffects.Marks;
+            if (choice.Marks != 0 || choice.Unmarks.Count != 0) effects |= QuestReplyEffects.Marks;
             if (choice.Door.Length != 0) effects |= QuestReplyEffects.DungeonDoor;
             if (choice.ReturnsHome) effects |= QuestReplyEffects.ReturnsHome;
             if (choice.PhantomPhoenix != 0 || choice.Dies) effects |= QuestReplyEffects.Phoenix;
@@ -1748,7 +1764,14 @@ namespace Jondo.Unity.Server.Handlers
                 // step leaves none: Mériana's branch (2039) keeps its twig when its protector comes.
                 if (fightChoice != null && fightChoice.Completes != 0)
                 {
-                    await Managers.Quests.CompleteByReplyAsync(session, fightChoice.Quest, fightChoice.Completes);
+                    bool advanced = await Managers.Quests.CompleteByReplyAsync(session, fightChoice.Quest, fightChoice.Completes);
+                    // A trade attached to a fight reply happens before the first turn.
+                    // Throwing the cannonball earns proof even if the sentries win.
+                    if (advanced && fightChoice.Takes != 0 && fightChoice.Gives != 0)
+                    {
+                        await TakeFromReplyAsync(session, fightChoice);
+                        await GiveFromReplyAsync(session, fightChoice);
+                    }
                     if (fightChoice.Marks != 0 && session.State.ElementsUsed.Add(fightChoice.Marks))
                     {
                         DatabaseManager.RememberElement(session.State.CharacterId, fightChoice.Marks);
@@ -1861,7 +1884,10 @@ namespace Jondo.Unity.Server.Handlers
             }
 
             // Ontoral Zo's (AlmanaxOfferingHandler).
-            if (AlmanaxOfferingHandler.Owns(SessionContext.State.OpenDialogueNpcId))
+            // The three replies about Sadida use the regular, criterion-checked dialogue tree.
+            if (AlmanaxOfferingHandler.Owns(SessionContext.State.OpenDialogueNpcId)
+                && !(SessionContext.State.OpenDialogueMessage == AlmanaxOfferingHandler.Welcome && reply == 51739)
+                && SessionContext.State.OpenDialogueMessage is not (39767 or 39768))
             {
                 var (question, replies, texts) = await AlmanaxOfferingHandler.ReplyAsync(stream, reply);
                 if (question == 0)
@@ -1973,6 +1999,11 @@ namespace Jondo.Unity.Server.Handlers
             if (elegidaAhora != null && !await CrocuzkoSacrifice.PayForAnswerAsync(session, elegidaAhora))
                 return;
 
+            // A reply with a price in energy («spendsEnergy»): the guard of the burning cave.
+            if (elegidaAhora is { SpendsEnergy: > 0 }
+                && !await CrocuzkoSacrifice.SpendAsync(session, elegidaAhora.SpendsEnergy))
+                return;
+
             // A reply that hands over one of several quests draws it now, among those this character
             // may take, and goes on as if it named that one: Darwin Chester's random hunt.
             if (elegidaAhora != null && elegidaAhora.StartsQuestOneOf.Count > 0)
@@ -2027,6 +2058,21 @@ namespace Jondo.Unity.Server.Handlers
 
             if (elegidaAhora != null && SessionContext.State.LastNpcReplies.Contains(reply))
                 await FleasterHideAndSeek.OnReplyAsync(session, SessionContext.State.OpenDialogueNpcId, talkedOn, reply);
+            if (elegidaAhora != null && SessionContext.State.OpenDialogueNpcId == 7467
+                && SessionContext.State.LastNpcReplies.Contains(reply))
+                await Minawax.ThrowAsync(session, reply);
+
+            // DPLN «Le serveur est actuellement en cours de maintenance». Selecting
+            // the original resets the attempt. The pessimistic second report only
+            // repeats the second circuit. Never act on a stale or forged reply.
+            if (elegidaAhora != null && SessionContext.State.LastNpcReplies.Contains(reply)
+                && Quests.Log?.Active(2109) == true)
+            {
+                if (elegidaAhora.TeleportsTo == 200802308 && reply is 49945 or 49947 or 49949 or 49951 or 49953 or 49955 or 64264)
+                    await Quests.AbandonAttemptAsync(session, 2109);
+                else if (reply == 50016 && SessionContext.State.OpenDialogueNpcId == 5138)
+                    await Quests.RepeatMarketCircuitAsync(session);
+            }
 
             // Does the answer buy something? Before the quest, takesAll consumption and marks, because
             // a purchase that fails must not leave marks, take items or start the quest.
@@ -2083,6 +2129,20 @@ namespace Jondo.Unity.Server.Handlers
                 DatabaseManager.RememberElement(GameState.CharacterId, elegidaAhora.Marks);
                 await Quests.RedrawElementsAfterMarkAsync(session, elegidaAhora.Marks);
                 await Managers.Achievements.AfterMarkAsync(session, elegidaAhora.Marks);
+                if (elegidaAhora.Marks == Managers.AerafalAuspices.LastAudience)
+                    await Managers.AerafalAuspices.RewardAsync(session);
+                await Managers.NightmareInvestigation.AfterMarkAsync(session, elegidaAhora.Marks);
+            }
+
+            // The marks the reply wipes («unmarks»), and who was there by them leaves.
+            if (elegidaAhora is { Unmarks.Count: > 0 })
+            {
+                await using var npcChanges = CriterionActors.TrackQuestNpcs(session);
+                foreach (int wiped in elegidaAhora.Unmarks)
+                {
+                    SessionContext.State.ElementsUsed.Remove(wiped);
+                    DatabaseManager.ForgetElements(GameState.CharacterId, wiped, wiped);
+                }
             }
 
             if (elegidaAhora is { OpensGate: > 0 })
@@ -2175,6 +2235,11 @@ namespace Jondo.Unity.Server.Handlers
             // after the window closes when it ends it -- «He neutralizado a la rata.» is kld, then
             // lqn 56 and ied 1633 in the capture.
             int questNpcId = SessionContext.State.OpenDialogueNpcId;
+            if (questNpcId == 3816 && elegidaAhora?.Quest == KolossiumSouls.Quest)
+            {
+                if (reply == 78021 && !await KolossiumSouls.TradeAsync(session)) return;
+                if (reply == 78024) await KolossiumSouls.AbandonAsync(session);
+            }
             int completesAfterClosing = 0;
             // A «completes» that is one of its own «completesAll» waits behind the others its step
             // lists before it: they go first, so it is open when its turn comes and the reply's gift
@@ -2308,7 +2373,8 @@ namespace Jondo.Unity.Server.Handlers
             // «Recoger el material», which hands the telekametro): the binding closes it first, and
             // the gift must not be lost for it.
             var closedByReply = await Managers.Quests.OnReplyChosenAsync(session, reply,
-                () => elegidaAhora == null ? Quests.CanShareNpc(questNpcId) : CanShareQuestReply(questNpcId, elegidaAhora));
+                () => elegidaAhora == null ? Quests.CanShareNpc(questNpcId) : CanShareQuestReply(questNpcId, elegidaAhora),
+                questNpcId);
 
             // And does this NPC guard a dungeon's door? If he goes in, the conversation has ended in a
             // map change and there is nothing more to tell him.
@@ -2528,6 +2594,10 @@ namespace Jondo.Unity.Server.Handlers
 
             // A conquest role taken (Hal Ylanza): its certificate, or the line that says not yet.
             long next = elegida.Next;
+            if (estado.OpenDialogueNpcId is 5175 or 5178 or 5181)
+                next = await Managers.Quests.ChangeTiwabbitAsync(session, next, reply);
+            if (estado.OpenDialogueNpcId == 5149 && estado.OpenDialogueMapId == 200803330)
+                next = AnkabarQuiz.Next(session, estado.OpenDialogueMessage, reply, next);
             if (estado.OpenDialogueNpcId == 7716 && estado.OpenDialogueMapId == 234753031
                 && Managers.Quests.Log?.Run(2536) is { } recipe)
                 next = Managers.OsavoraRecipe.Next(recipe, estado.OpenDialogueMessage, reply, next, elegida.OtherwiseNext);

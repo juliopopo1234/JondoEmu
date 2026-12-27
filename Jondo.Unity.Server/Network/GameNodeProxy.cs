@@ -827,6 +827,9 @@ namespace Jondo.Unity.Server.Network
                 case Game.ShortcutBarClearRequest clear:
                     if (GameEntryDispatch.IsAllowed(session, clear)) await ItemBarHandler.ClearAsync(session, clear);
                     break;
+                case Game.ForgettableSpellActionRequest choose when Managers.OsatopiaDeck.Active:
+                    if (GameEntryDispatch.IsAllowed(session, choose)) await Managers.OsatopiaDeck.Request(session, choose);
+                    break;
                 case Game.SpellVariantActivationRequest variant:
                     if (GameEntryDispatch.IsAllowed(session, variant)) await SpellHandler.HandleVariantAsync(session, variant);
                     break;
@@ -958,7 +961,10 @@ namespace Jondo.Unity.Server.Network
                     if (GameEntryDispatch.IsAllowed(session, transfer)) await BulkTransferAsync(session, transfer);
                     break;
                 case Game.ExchangeObjectMoveRequest move:
-                    if (GameEntryDispatch.IsAllowed(session, move)) await MoveInExchangeAsync(session, move);
+                    if (!GameEntryDispatch.IsAllowed(session, move)) break;
+                    await MoveInExchangeAsync(session, move);
+                    // The 3.8 client frees a workshop slot and waits for this before it fills it again.
+                    await session.SendIfCarriedAsync(new Game.ExchangeObjectMoveResponse(move.ObjectUid > 0 && move.Quantity != 0), frame.Uid.Value);
                     break;
                 case Game.ExchangeObjectsMoveRequest stacks:
                     if (GameEntryDispatch.IsAllowed(session, stacks)) await MoveStacksAsync(session, stacks);
@@ -1073,7 +1079,7 @@ namespace Jondo.Unity.Server.Network
                         await GuildHandler.WeeklyResetAsync(session, frame.Uid.Value);
                     break;
                 case Game.MapMovementRequest or Game.MapMovementCancelRequest
-                    or Game.MapMovementConfirmRequest or Game.MapChangeRequest:
+                    or Game.MapMovementConfirmRequest or Game.MapChangeRequest or Game.MapChangeOrientationRequest:
                     await MovementDispatch.TryHandleAsync(session, frame, entryService.OnMapChange);
                     break;
                 case Game.InfiniteDreamTeleportRequest dreamTeleport:

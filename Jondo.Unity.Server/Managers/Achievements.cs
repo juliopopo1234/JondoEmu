@@ -267,6 +267,7 @@ namespace Jondo.Unity.Server.Managers
             var state = SessionContext.State;
             if (book == null || Log == null) return;
 
+            await AerafalAuspices.EnterAsync(session, mapId);
             var candidates = ArrivedOn(book, mapId, subAreaId);
 
             if (state.AchievementLevelChecked != state.CharacterLevel)
@@ -839,6 +840,13 @@ namespace Jondo.Unity.Server.Managers
             {
                 "SC" => ServerGameType,
 
+                // The life and the energy he has left, and how many characters stand on his map: the
+                // spirits of «Terres sacrées» (2157) that only show to somebody at death's door.
+                "CL" => SessionContext.Current is { } living
+                    ? living.Combat.GetPlayerMaxHp() - RestingLife.MissingAt(S.CharacterId, DateTime.UtcNow) : null,
+                "CE" => Energy.Of(S.CharacterId),
+                "MK" => SessionRegistry.OnMap(S.MapId).Count,
+
                 // The server's season, the client's SeasonCriterion: the current one of the server's
                 // own seasons (Temporis), which a classic server has none of. «(SC!5|ST!5)» on the
                 // young's equipment the monsters drop keeps it from the fifth Temporis only.
@@ -898,6 +906,11 @@ namespace Jondo.Unity.Server.Managers
             public long? Count(string op, long key, string flag) => op switch
             {
                 "PO" => Equipment.HowMany(SessionContext.Current, (int)key),
+                // How many characters stand on the map named, «MK>205521925,3».
+                // With a cell, only those who stand on it: «MK>205259265,306,0».
+                "MK" => int.TryParse(flag, out int plate)
+                    ? SessionRegistry.OnMap(key).Count(one => one.State.CellId == plate)
+                    : SessionRegistry.OnMap(key).Count,
                 // Worn, the client's «POE»: the Kama Baraka's Dados de la Suerte, the rikiki wand.
                 "POE" => Equipment.HowManyWorn(SessionContext.Current, (int)key),
 
@@ -912,9 +925,9 @@ namespace Jondo.Unity.Server.Managers
                 "Sc" => SeasonalEvents.IsOn((int)key, Almanax.Clock()) ? 1 : 0,
 
                 // The days since an item held was received (its 805): «DD>7,31582».
-                "DD" => Equipment.DaysSinceReceived(SessionContext.Current, (int)key, DateTimeOffset.UtcNow),
-                "DH" => Equipment.HoursSinceReceived(SessionContext.Current, (int)key, DateTimeOffset.UtcNow),
-                "DM" => Equipment.MinutesSinceReceived(SessionContext.Current, (int)key, DateTimeOffset.UtcNow),
+                "DD" => Equipment.DaysSinceReceived(SessionContext.Current, (int)key, Jondo.Unity.World.Quests.QuestCriterion.Now),
+                "DH" => Equipment.HoursSinceReceived(SessionContext.Current, (int)key, Jondo.Unity.World.Quests.QuestCriterion.Now),
+                "DM" => Equipment.MinutesSinceReceived(SessionContext.Current, (int)key, Jondo.Unity.World.Quests.QuestCriterion.Now),
 
                 // An alteration carried, the client's «HA=88».
                 "HA" => Alterations.Has(S.CharacterId, (int)key) ? 1 : 0,
@@ -944,6 +957,14 @@ namespace Jondo.Unity.Server.Managers
                 // A mark among the character's used elements, the server's own («Ue!-1475001»): a
                 // Tamiter larva of «La risueña miaumiena» caught stays gone from its map, the
                 // reply that caught it having left the mark (DialogueChoice.Marks).
+                "Rh" when key == 2047 => TreasureHunts.Get(SessionContext.Current.CharacterId, TreasureHunts.Legendary)?.Legendary is >= 53 and <= 56 ? 1 : 0,
+                // The stuffed gull names one of the 41 areas. The persisted quest
+                // draw keeps the same clue and the same pack after a reconnect.
+                "Dk" when key is >= 1 and <= 41 => S.Quests?.Run(2091) is { Finished: false } run
+                    && 1 + (uint)run.Seed % 41 == key ? 1 : 0,
+                "Ak" when key is >= 1 and <= 10 => FossilAmber.Site(SessionContext.Current) + 1 == key ? 1 : 0,
+                "Ks" when key == 2514 => KolossiumSouls.Carried(SessionContext.Current) != null ? 1 : 0,
+                "Bp" when key == 714 => SainBallotin.Paired(S, false) ? 1 : 0,
                 "Ue" => S.ElementsUsed.Contains((int)key) ? 1 : 0,
 
                 AchievementCatalogue.ExploreKey => Tally(AchievementCatalogue.ExploreKey, key),

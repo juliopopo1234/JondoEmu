@@ -28,6 +28,7 @@ namespace Jondo.Unity.Server.Managers
             Managers.NpcHarvests.ForgetContent();
             Managers.FollowerLifetimes.Forget();
             Managers.ItemLifetimes.Forget();
+            Managers.BoundItems.Forget();
             Managers.BlessingRule.Forget();
             Handlers.NpcBarterHandler.Forget();
             Managers.MapStagings.Forget();
@@ -64,7 +65,10 @@ namespace Jondo.Unity.Server.Managers
             Managers.RecurringCurses.Reload();
             Managers.ItemGains.Reload();
             Managers.ItemUses.Reload();
+            Managers.TiredItems.Reload();
+            Managers.NpcWanderers.Reload();
             Managers.AlterationSpells.Reload();
+            Managers.OpeningSpells.Reload();
             Managers.MapPlacements.Reload();
             Managers.MonsterPartyGrades.Reload();
             Managers.Cosmetics.ReloadLostAppearances();

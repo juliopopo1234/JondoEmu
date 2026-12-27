@@ -49,8 +49,16 @@ namespace Jondo.Unity.Server.Managers
             /// </summary>
             public int[] Documents { get; init; } = System.Array.Empty<int>();
 
-            public int DocumentFor(long character)
-                => Documents.Length == 0 ? Document : Documents[PuzzleMarks.Variant(character, Documents.Length)];
+            // The same console can reveal another page while a later quest is active.
+            public int ActiveQuest { get; init; }
+            public int QuestDocument { get; init; }
+
+            public int DocumentFor(long character, Func<int, bool>? active = null)
+            {
+                if (ActiveQuest > 0 && QuestDocument > 0 && active?.Invoke(ActiveQuest) == true)
+                    return QuestDocument;
+                return Documents.Length == 0 ? Document : Documents[PuzzleMarks.Variant(character, Documents.Length)];
+            }
 
             /// <summary>The question's sentence. Zero when the reading asks nothing.</summary>
             public int Question { get; init; }
@@ -198,6 +206,8 @@ namespace Jondo.Unity.Server.Managers
                         Document = document != 0 ? document : documents.Count > 0 ? documents[0] : views[0].Document,
                         Criterion = row.TryGetProperty("criterion", out var criterion)
                             && criterion.ValueKind == JsonValueKind.String ? criterion.GetString() ?? "" : "",
+                        ActiveQuest = (int)Number(row, "activeQuest"),
+                        QuestDocument = (int)Number(row, "questDocument"),
                         HandOut = row.TryGetProperty("handOut", out var handOut) && handOut.ValueKind == JsonValueKind.True,
                         Documents = documents.ToArray(),
                         Views = views.ToArray(),

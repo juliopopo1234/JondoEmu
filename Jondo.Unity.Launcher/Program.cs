@@ -68,6 +68,8 @@ namespace Jondo.Unity.Launcher
             // The part of the setup that needs an administrator: a process of its own, no window.
             if (Array.IndexOf(args, "--elevated-setup") >= 0) return Setup.SystemIntegration.ElevatedMain(args);
             if (Array.IndexOf(args, "--uninstall-run") >= 0) return Setup.Uninstaller.RunMain(args);
+            // The 2.07 client's sound: a process of its own too, which outlives the window.
+            if (args is [Setup.FlashSound.Argument, var reg]) return Setup.FlashSound.RunMain(reg);
 
             UserDirectories.ConfigurePortableProfile();
 
@@ -135,7 +137,7 @@ namespace Jondo.Unity.Launcher
 
                 // Only start a server when the launcher manages it. An external loopback server
                 // needs neither a relay nor a new process.
-                if (UI.LauncherPreferences.ServerIsLocal) AsegurarQueHayServidor().GetAwaiter().GetResult();
+                if (UI.LauncherPreferences.ServerForRun.RunsHere) AsegurarQueHayServidor().GetAwaiter().GetResult();
 
                 BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
                 Console.WriteLine("[Launcher] Window closed. The server keeps running.");
@@ -158,12 +160,16 @@ namespace Jondo.Unity.Launcher
             => !serverIsLocal && Network.RemoteRelay.RoutesFor(host, ports ?? PublicServerPorts.Default,
                 OperatingSystem.IsWindows()).Length > 0;
 
+        /// <summary>An edition on this machine is spoken to on its own ports: the classic ones, which a relay would listen on, are the classic world's.</summary>
+        internal static bool NeedsRelay(UI.LauncherPreferences.SavedServer server)
+            => server.Edition == 0 && NeedsRelay(server.IsLocal, server.Host, server.Ports);
+
         internal static void ConfigureServerRelay(UI.LauncherPreferences.SavedServer server)
         {
             Network.RemoteRelay.Stop();
             try
             {
-                if (NeedsRelay(server.IsLocal, server.Host, server.Ports))
+                if (NeedsRelay(server))
                 {
                     Network.RemoteRelay.Start(server.Host, server.Ports);
                     Console.WriteLine($"[Launcher] Local relay active to {server.Ports.HaapiUri(server.Host).IdnHost}.");
@@ -187,7 +193,7 @@ namespace Jondo.Unity.Launcher
         /// </summary>
         internal static async Task AsegurarQueHayServidor()
         {
-            if (Network.ControlClient.ServidorVivo())
+            if (Network.ControlClient.HostAlive())
             {
                 Console.WriteLine("[Launcher] There is a server running; attaching to it.");
                 return;
@@ -196,7 +202,7 @@ namespace Jondo.Unity.Launcher
             // The version chosen last time, when its server is there to be started; else the usual one, so that the
             // accounts are not left waiting while the window says what the other lacks.
             var game = UI.LauncherPreferences.GameVersion;
-            if (game != GameVersion.Stable && !game.IsFlash && Setup.VersionSetup.ServerReady(game))
+            if (game != GameVersion.Stable && !game.PlayedByAnyServer && Setup.VersionSetup.ServerReady(game))
             {
                 var own = Setup.VersionSetup.LayoutOf(game);
                 Console.WriteLine($"[Launcher] No server listening; starting the {game.Client} one.");

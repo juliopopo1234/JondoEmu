@@ -17,18 +17,6 @@ public static partial class FightHandler
     private static bool KeepsSourceThreshold(FightInstance fight, Fighter target, Buff threshold)
         => IsSourceSistersFight(fight) && target.MonsterId == 8403 && threshold.HechizoOrigen == 33143;
 
-    private static async Task TriggerCrossedThresholdAsync(NetworkStream stream, FightInstance fight,
-                                                          Fighter target, Buff threshold)
-    {
-        if (threshold == null || !target.IsAlive || !SeVaAlCruzarlo(threshold)) return;
-        if (!KeepsSourceThreshold(fight, target, threshold))
-        {
-            if (!target.Buffs.QuitarFila(threshold)) return;
-            await ATodosAsync(fight, new Jondo.Unity.Protocol.Game.FightEffectRemovedEvent(target.Id, threshold.Numero));
-        }
-        await DispararAsync(stream, fight, target, EffectEngine.AlCruzarElUmbral(threshold.HechizoOrigen));
-    }
-
     /// <summary>Utu survives; her native final spell ends Tiama's memory as a free defeat.</summary>
     internal static async Task<bool> TryEndSourceSistersAsync(NetworkStream stream, FightInstance fight)
     {

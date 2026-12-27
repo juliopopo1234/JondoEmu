@@ -42,9 +42,10 @@ namespace Jondo.Unity.Server.Managers
             public IReadOnlyList<(int Monster, int Grade)> DrawMonsters(Random? random = null)
             {
                 if (MonsterPool.Count == 0 || MonsterCount <= 0) return Monsters;
-                var drawn = new List<(int Monster, int Grade)>();
+                // Fixed members (e.g. the nightmare anchor) accompany the random guards.
+                var drawn = new List<(int Monster, int Grade)>(Monsters);
                 var dice = random ?? Random.Shared;
-                for (int i = 0; i < MonsterCount; i++) drawn.Add(MonsterPool[dice.Next(MonsterPool.Count)]);
+                for (int i = 0; i < MonsterCount && drawn.Count < 8; i++) drawn.Add(MonsterPool[dice.Next(MonsterPool.Count)]);
                 return drawn;
             }
             public IReadOnlyList<(int Monster, int Grade)> Allies { get; init; } = Array.Empty<(int, int)>();
@@ -290,6 +291,8 @@ namespace Jondo.Unity.Server.Managers
         /// <summary>The fight this reply to this NPC starts here, or null.</summary>
         public static Fight? For(int npcId, long mapId, long reply)
         {
+            if (mapId == SkaleTraining.Room && SkaleTraining.IsRecruit(npcId))
+                return SkaleTraining.Match(Load(), npcId, reply);
             foreach (var fight in Load())
             {
                 if (fight.ElementId != 0 || fight.OnEnter || fight.Reach > 0) continue;

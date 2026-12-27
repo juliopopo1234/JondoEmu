@@ -165,6 +165,8 @@ internal sealed class MapInformationService(IMapInformationBackend backend)
             // then sees the character as he arrives.
             using (SessionContext.Push(session))
                 await Managers.FightWinAlterations.OnSubAreaEnteredAsync(session, subAreaId);
+            if (Managers.OsatopiaSeason.RefreshOnArrival(session.CharacterId))
+                await CharacteristicsMessages.Live.SendAsync(session);
             await Managers.Quests.OnMapEnteredAsync(session, enteredMap, subAreaId);
             if (!conditional || session.MapId != enteredMap || session.State.IsInFight)
                 return false;
@@ -176,8 +178,11 @@ internal sealed class MapInformationService(IMapInformationBackend backend)
             => Managers.Achievements.OnMapEnteredAsync(session, session.MapId, subAreaId);
         public Task EnterConquestMapAsync(GameSession session, int subAreaId)
             => ConquestHandler.OnMapEnteredAsync(session, subAreaId);
-        public Task EnterLingeringRoomAsync(GameSession session)
-            => Managers.LingeringRooms.OnMapEnteredAsync(StreamOf(session), session.CharacterId, session.MapId);
+        public async Task EnterLingeringRoomAsync(GameSession session)
+        {
+            await Managers.LingeringRooms.OnMapEnteredAsync(StreamOf(session), session.CharacterId, session.MapId);
+            await DungeonHandler.TellTheWayOutAsync(session);
+        }
         public Task RestorePhantomAsync(GameSession session) => PhantomHandler.OnMapLoadedAsync(session);
         public Task ShowMapStagingAsync(GameSession session)
             => Managers.MapStagings.ShowAsync(session, Managers.MapStagings.OnArrival(session.MapId));

@@ -1,0 +1,168 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Server.Fights;
+
+/// <summary>The ground of a fight: the cells around where it broke out that can be reached from there on foot.</summary>
+public sealed class Arena
+{
+    /// <summary>How far from the middle it goes, each way.</summary>
+    private const int Reach = 9;
+    private const int Side = 2 * Reach + 1;
+
+    /// <summary>How much somebody climbs or drops in one step.</summary>
+    private const int Climb = 2;
+
+    private static readonly (int X, int Y)[] Ways = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+
+    private readonly Dictionary<(int, int), (short Altitude, ushort Floor)> _ground = [];
+    private readonly Dictionary<Cell, byte> _sides = [];
+    private readonly int _x, _y;
+    private readonly WorldMaps? _maps;
+    private readonly Dictionary<(int, int), IReadOnlyList<Ground>> _floors = [];
+
+    /// <param name="maps">The ground of the worlds; without it the arena is flat and open.</param>
+    /// <param name="centre">What it goes around, when it is not the middle, from which all its ground is reached.</param>
+    /// <param name="level">Whether it is only the ground at the altitude of the middle.</param>
+    public Arena(Place middle, WorldMaps? maps, bool level = false, (int X, int Y)? centre = null)
+    {
+        World = middle.World;
+        _maps = maps;
+        _flat = [new Ground(middle.Altitude, 0, false, 0, 0, 0)];
+        (int cx, int cy) = centre ?? (middle.X, middle.Y);
+        (_x, _y) = (cx - Reach, cy - Reach);
+        Queue<Cell> left = new([new Cell(middle.X, middle.Y, middle.Altitude)]);
+        _ground[(middle.X, middle.Y)] = GroundAt(maps, middle.X, middle.Y, middle.Altitude) ?? (middle.Altitude, 0);
+        while (left.TryDequeue(out Cell from))
+            foreach (var (dx, dy) in Ways)
+            {
+                (int x, int y) = (from.X + dx, from.Y + dy);
+                if (Math.Abs(x - cx) > Reach || Math.Abs(y - cy) > Reach || _ground.ContainsKey((x, y)))
+                    continue;
+                if (GroundAt(maps, x, y, from.Altitude) is not { } ground || level && ground.Altitude != middle.Altitude)
+                    continue;
+                _ground[(x, y)] = ground;
+                left.Enqueue(new Cell(x, y, ground.Altitude));
+            }
+    }
+
+    public long World { get; }
+
+    public int Count => _ground.Count;
+
+    public IEnumerable<Cell> All => _ground.Select(each => new Cell(each.Key.Item1, each.Key.Item2, each.Value.Altitude));
+
+    public Cell? At(int x, int y) => _ground.TryGetValue((x, y), out var ground) ? new Cell(x, y, ground.Altitude) : null;
+
+    /// <summary>Which side may start from a cell, or null when none.</summary>
+    public int? SideOf(Cell cell) => _sides.TryGetValue(cell, out byte side) ? side : null;
+
+    /// <summary>Cuts the ground in two halves, one towards each, and gives to each side the nearest cells of its own.</summary>
+    public void Share(Cell first, Cell second, int cells)
+    {
+        List<Cell> all = [.. Nearest(first).OrderBy(cell => Distance(cell, first) - Distance(cell, second))];
+        int half = all.Count / 2;
+        foreach (Cell cell in all.Take(half).OrderBy(cell => Distance(cell, first)).Take(cells))
+            _sides[cell] = 0;
+        foreach (Cell cell in all.Skip(half).OrderBy(cell => Distance(cell, second)).Take(cells))
+            _sides[cell] = 1;
+    }
+
+    public IEnumerable<Cell> Around(Cell cell) =>
+        Ways.Select(way => At(cell.X + way.X, cell.Y + way.Y)).OfType<Cell>()
+            .Where(next => Math.Abs(next.Altitude - cell.Altitude) <= Climb);
+
+    /// <summary>The cells from the nearest to the farthest of one.</summary>
+    public IEnumerable<Cell> Nearest(Cell from) =>
+        _ground.Select(cell => new Cell(cell.Key.Item1, cell.Key.Item2, cell.Value.Altitude))
+            .OrderBy(cell => Distance(from, cell)).ThenBy(cell => cell.X).ThenBy(cell => cell.Y);
+
+    public static int Distance(Cell one, Cell other) => Math.Abs(one.X - other.X) + Math.Abs(one.Y - other.Y);
+
+    /// <summary>The shortest way between two cells round the taken ones, both ends in it; null when there is none.</summary>
+    public IReadOnlyList<Cell>? Way(Cell from, Cell to, Func<Cell, bool> taken)
+    {
+        Dictionary<Cell, Cell> before = new() { [from] = from };
+        Queue<Cell> left = new([from]);
+        while (left.TryDequeue(out Cell cell))
+        {
+            if (cell == to)
+            {
+                List<Cell> way = [cell];
+                while (cell != from)
+                    way.Add(cell = before[cell]);
+                way.Reverse();
+                return way;
+            }
+
+            foreach (Cell next in Around(cell))
+                if (!before.ContainsKey(next) && !taken(next))
+                {
+                    before[next] = cell;
+                    left.Enqueue(next);
+                }
+        }
+
+        return null;
+    }
+
+    private readonly Ground[] _flat;
+
+    private readonly Dictionary<(int, int), IReadOnlyList<Ground>> _seen = [];
+
+    /// <summary>What there is to see in a cell: a fence can be low enough to look over it.</summary>
+    public IReadOnlyList<Ground> SeenAt(int x, int y)
+    {
+        if (_maps is null)
+            return _flat;
+        if (!_seen.TryGetValue((x, y), out IReadOnlyList<Ground>? seen))
+            _seen[(x, y)] = seen = [.. _maps.SeenAt(World, x, y)];
+        return seen;
+    }
+
+    /// <summary>Everything there is in a cell, of the fight or not, for what goes over it.</summary>
+    public IReadOnlyList<Ground> FloorsOf(int x, int y)
+    {
+        if (_maps is null)
+            return _flat;
+        if (!_floors.TryGetValue((x, y), out IReadOnlyList<Ground>? floors))
+            _floors[(x, y)] = floors = [.. _maps.At(World, x, y)];
+        return floors;
+    }
+
+    public int IndexOf(Cell cell) => (cell.Y - _y) * Side + (cell.X - _x);
+
+    public FightGround Describe(IReadOnlyList<Cell> standing)
+    {
+        ushort[] cells = new ushort[Side * Side];
+        Array.Fill(cells, FightGround.Outside);
+        foreach (var ((x, y), (altitude, floor)) in _ground)
+            cells[IndexOf(new Cell(x, y, altitude))] = floor;
+        byte[] sides = new byte[cells.Length];
+        Array.Fill(sides, FightGround.NoSide);
+        foreach (var (cell, side) in _sides)
+            sides[IndexOf(cell)] = side;
+        return new FightGround(World, _x, _y, Side, Side, cells)
+        {
+            Sides = sides,
+            LowestAltitude = _ground.Values.Min(ground => ground.Altitude),
+            HighestAltitude = _ground.Values.Max(ground => ground.Altitude),
+            Standing = [.. standing.Select((cell, slot) => (slot, IndexOf(cell)))],
+        };
+    }
+
+    private (short Altitude, ushort Floor)? GroundAt(WorldMaps? maps, int x, int y, short from)
+    {
+        if (maps is null)
+            return (from, 0);
+        ushort floor = 0;
+        foreach (Ground ground in maps.At(World, x, y))
+        {
+            if (ground.Walkable && Math.Abs(ground.Altitude - from) <= Climb)
+                return (ground.Altitude, floor);
+            floor++;
+        }
+
+        return null;
+    }
+}

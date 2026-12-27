@@ -93,7 +93,7 @@ namespace Jondo.Unity.Server.Managers
         public int DamageElement { get; init; }
         public int DamageDistance { get; init; }
         public int DamageSpellBonus { get; init; }
-        /// <summary>A scripted life debit resolved while its target's invulnerability was removed,
+        /// <summary>A chained blow resolved while its target's invulnerability was removed or disabled,
         /// before a later row restored it. This applies only to the selected recipient.</summary>
         public bool IgnoreReappliedShield { get; init; }
         public bool CriticalDamage { get; init; }
@@ -459,7 +459,7 @@ namespace Jondo.Unity.Server.Managers
         public bool Replays => Waiting.EffectId is 405 or 2796 or 1048
             or EffectSupport.ChangeLook or EffectSupport.ChangeAppearance
             or EffectSupport.VitalityPercentBonus or EffectSupport.VitalityPercentMalus
-            or EffectSupport.VitalityPercentBoost;
+            or EffectSupport.VitalityPercentBoost or EffectSupport.VitalityPercentLoss;
     }
 
     /// <summary>
@@ -3036,6 +3036,14 @@ namespace Jondo.Unity.Server.Managers
         public const string AlSerCurado = "H";
         public const string AlCurar = "CH";
 
+        /// <summary>
+        /// The bearer's life points changed by something that is no blow: a heal, a life steal,
+        /// life given or paid. Corruption's count (21042, 792 of 21090) waits on it and on nothing
+        /// else, and the guide has it go up by healing: «Se soigner trois fois en étant en mêlée
+        /// avec lui», life steal included.
+        /// </summary>
+        public const string LifePointsChanged = "LPU";
+
         /// <summary>A state goes on the bearer (EON&lt;n&gt;) or comes off him (EOFF&lt;n&gt;).</summary>
         public static string AlPonerseElEstado(int estado) => "EON" + estado;
         public static string AlQuitarseElEstado(int estado) => "EOFF" + estado;
@@ -3779,7 +3787,18 @@ namespace Jondo.Unity.Server.Managers
                             // distance took 10% a cell off a point's and the whole map's.
                             DamageDistance = FalloffCells(efecto, caster.CellId, aimedCell, recipient.CellId),
                             DamageSpellBonus = spellBonus,
-                            IgnoreReappliedShield = ((ReferenceEquals(caster, recipient)
+                            // A nested arm attack disables a state (952), hits, then removes
+                            // its own effects (406). Resolve protection now, before the cleanup
+                            // restores it. Only the original recipient can use this snapshot.
+                            IgnoreReappliedShield = (fuera.Any(previous =>
+                                    previous.HechizoOrigen == spell
+                                    && ReferenceEquals(previous.Sobre, recipient)
+                                    && previous.Buff is { EffectId: EffectSupport.DisableState } disabled
+                                    && recipient.Buffs.Desactivado(disabled.Estado)
+                                    && SpellStates.Of(disabled.Estado) is { Invulnerable: true })
+                                && !SpellStates.ShieldsFromBlow(recipient,
+                                    Jondo.Unity.World.Maps.MapGeometry.Distance(golpeador.CellId, recipient.CellId)))
+                                || ((ReferenceEquals(caster, recipient)
                                     && Fijos.Contains(efecto.EffectId))
                                 || IsSummonDeathDebit(efecto, caster, recipient))
                                 && !SpellStates.ShieldsFromBlow(recipient, 0)
@@ -6356,6 +6375,11 @@ namespace Jondo.Unity.Server.Managers
                     Trampa => Jondo.Unity.World.Fights.Disparo.AlPisar,
                     GlifoDeInicioDeTurno => Jondo.Unity.World.Fights.Disparo.AlEmpezarElTurno,
                     GlifoDeFinDeTurno => Jondo.Unity.World.Fights.Disparo.AlAcabarElTurno,
+                    // Kabahal lays these through child spells. A different spell (19872
+                    // or 19931) activates them. They are spent once, even when occupied.
+                    // The runic golem also uses a separate spell (20155). A
+                    // step or turn start must not debuff it on the same rune again.
+                    Runa when quienLanza.MonsterId is 6654 or 6702 => Jondo.Unity.World.Fights.Disparo.AlActivarse,
                     Runa when !PlayerSpells.Contains(hechizo)
                               && (SetsOffItsOwnRunes(hechizo) || SetsOffItsOwnRunes(efecto.DiceNum))
                         => Jondo.Unity.World.Fights.Disparo.AlActivarse,
@@ -6739,7 +6763,8 @@ namespace Jondo.Unity.Server.Managers
 
             if (efecto.EffectId == EffectSupport.VitalityPercentMalus
                 || efecto.EffectId == EffectSupport.VitalityPercentBonus
-                || efecto.EffectId == EffectSupport.VitalityPercentBoost)
+                || efecto.EffectId == EffectSupport.VitalityPercentBoost
+                || efecto.EffectId == EffectSupport.VitalityPercentLoss)
             {
                 if (efecto.Delay > 0) return Pendiente(combate, quienLanza, sobre, hechizo, grado, efecto, ronda);
                 int porciento = efecto.DiceNum != 0 ? efecto.DiceNum : efecto.Value;
@@ -6756,14 +6781,21 @@ namespace Jondo.Unity.Server.Managers
                 // and moves it back when the buff falls.
                 // Percentage bonuses use life before combat vitality buffs. In Arbre de vie's
                 // capture both successive +100% rows add 630, not 630 then 1260. Likewise
-                // the Sacrifiée's +50% and +100% growth must not compound each other.
-                int baseLife = efecto.EffectId == EffectSupport.VitalityPercentBonus
+                // the Sacrifiée's +50% and +100% growth must not compound each other, nor the
+                // +200% each of Hyakune's eyes takes every turn (20040): a hundred points at birth
+                // and two hundred more a turn, not three times what it had.
+                int baseLife = efecto.EffectId is EffectSupport.VitalityPercentBonus or EffectSupport.VitalityPercentBoost
+                        or EffectSupport.VitalityPercentLoss
                     ? sobre.MaxHP - sobre.Buffs.Puestos.Where(b => !b.Pendiente && b.Caracteristica == VitalityCharacteristic)
                                                      .Sum(b => b.Cuanto)
                     : sobre.MaxHP;
                 int puntos = Math.Max(1, baseLife) * porciento / 100;
                 if (puntos <= 0) return null;
-                if (efecto.EffectId == EffectSupport.VitalityPercentMalus) puntos = -puntos;
+                if (efecto.EffectId is EffectSupport.VitalityPercentMalus or EffectSupport.VitalityPercentLoss) puntos = -puntos;
+
+                // 1033 never takes the last point; 2845's shares add up, and the one that takes
+                // the whole of the life kills.
+                bool takesItAll = efecto.EffectId == EffectSupport.VitalityPercentLoss && sobre.MaxHP + puntos <= 0;
 
                 // The row moves his maximum and his life with it, and back when it goes (Fighter.MoveLife).
                 int comoSePinta = puntos < 0 ? EffectSupport.VitalityFlatMalus : EffectSupport.VitalityFlatBonus;
@@ -6780,7 +6812,7 @@ namespace Jondo.Unity.Server.Managers
                     Disparador = AlLanzar,
                     CaducaEnRonda = Caduca(efecto, ronda),
                     EmpiezaEnRonda = Empieza(efecto, ronda),
-                    ShareOfLife = true,
+                    ShareOfLife = !takesItAll,
                 }, combate.SiguienteEmbrujo);
 
                 return new Outcome
@@ -7478,6 +7510,12 @@ namespace Jondo.Unity.Server.Managers
             // Fixed healing uses one roll for the whole zone. Distance falloff changes only that
             // shared base; Intelligence, flat heals and the target's received-healing multiplier
             // are then applied independently. Power and damage bonuses never participate.
+            // Rivet (3196) restores 100 or 200 HP even when the character standing on
+            // the glyph has high intelligence. Keep normal healing limits and triggers.
+            if (efecto.EffectId == EffectSupport.FlatHeal)
+                return ApplyHealing(combate, quienLanza, sobre, hechizo, grado, efecto,
+                                    ronda, DelDado(efecto.DiceNum, efecto.DiceSide, efecto.Value));
+
             if (EsCuraFija(efecto.EffectId))
             {
                 if (sobre == null || !sobre.IsAlive) return null;

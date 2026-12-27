@@ -145,6 +145,10 @@ namespace Jondo.Unity.Server.Handlers
             if (me.CharacterId == 0 || me.IsInFight || me.FightId != 0) return;
             var stream = session.Stream ?? throw new InvalidOperationException("Alteration feature hooks require a connected game session.");
 
+            // An idle client may not ping across Tuesday. The session clock still runs.
+            if (me.KeyringRefreshAt is { } reset && DateTime.Now >= reset)
+                await InventoryMessages.RefreshKeyringAsync(session);
+
             // The rooms not to linger in: the curse the time spent in them has earned.
             await LingeringRooms.CheckAsync(stream, me.CharacterId, me.MapId);
 
@@ -153,10 +157,12 @@ namespace Jondo.Unity.Server.Handlers
 
             // And the bonus slots' items that count minutes, a perlequín's flavour, whose end has come.
             long seconds = new DateTimeOffset(now).ToUnixTimeSeconds();
+            // The lifetimes quests wait for follow the harness's clock.
+            long aged = Jondo.Unity.World.Quests.QuestCriterion.Now.ToUnixTimeSeconds();
             var ended = Equipment.All(session).Where(i => BonusSlots.IsBonusSlot(i.Position))
                                      .Where(i => (BonusSlots.EndsAt(i.Effects) is > 0 and var end && end <= seconds)
                                                  // And the followers whose minutes are up: the pingwobble digests its fish.
-                                                 || FollowerLifetimes.Ended(i, seconds))
+                                                 || FollowerLifetimes.Ended(i, aged))
                                      .ToList();
             foreach (var item in ended) await RemoveSlotItemAsync(session, item);
 
@@ -164,7 +170,7 @@ namespace Jondo.Unity.Server.Handlers
             // marker of a group beaten or a jar emptied wears off, and what it hid comes back.
             if (ItemLifetimes.Any)
             {
-                var worn = Equipment.All(session).Where(i => !ended.Contains(i) && ItemLifetimes.Ended(i, seconds)).ToList();
+                var worn = Equipment.All(session).Where(i => !ended.Contains(i) && ItemLifetimes.Ended(i, aged)).ToList();
                 var changedTemplates = new HashSet<int>();
                 foreach (var item in worn)
                 {

@@ -1,0 +1,132 @@
+using Jondo.Wakfu.Server.Data;
+
+namespace Jondo.Wakfu.Server.Fights;
+
+/// <summary>What waits on somebody for something to happen, and is set off or taken away by it.</summary>
+public sealed partial class Fight
+{
+    /// <summary>However effects set each other off, after so many in one go something is wrong and they stop.</summary>
+    private const int MostSetOff = 500;
+
+    /// <summary>What is being carried out because of something else: nothing sets itself off again.</summary>
+    private readonly HashSet<(int Effect, long Caster, long Target)> _goingOn = [];
+    private int _setOff;
+
+    /// <summary>The spell being cast, for the conditions that ask for it.</summary>
+    internal FightSpell? Casting { get; private set; }
+
+    /// <summary>An event of the fight itself, such as a turn that starts.</summary>
+    /// <summary>What starts some turns after it was cast: whose turns they are, and how many are left.</summary>
+    private readonly List<(Fighter Clock, int Turns, Action Starts)> _later = [];
+
+    internal void Later(Fighter clock, int turns, Action starts) => _later.Add((clock, turns, starts));
+
+    /// <summary>A turn of somebody starts: what was waiting for that many of them begins.</summary>
+    internal void StartDelayed(Fighter fighter)
+    {
+        List<Action> now = [];
+        for (int at = 0; at < _later.Count; at++)
+        {
+            (Fighter clock, int turns, Action starts) = _later[at];
+            if (clock != fighter)
+                continue;
+            _later[at] = (clock, turns - 1, starts);
+            if (turns > 1)
+                continue;
+            now.Add(starts);
+            _later.RemoveAt(at--);
+        }
+
+        foreach (Action starts in now)
+            starts();
+    }
+
+    internal void Raise(int id, Fighter who, Fighter? target = null) => Raise(Happening.Of(id, who, target), Moment.Event);
+
+    // A round is shared by the whole arena. Listeners interested in anybody still fire only once.
+    internal void Broadcast(int id)
+    {
+        _setOff = 0;
+        Raise(new Happening(new HashSet<int> { id }, null, null) { ToAll = true }, Moment.Event);
+    }
+
+    /// <summary>What waits for somebody to pay with its points comes in at the same moments as with an effect.</summary>
+    private void RaisePaid(Fighter who, int action, int movement, int wakfu, FightSpell? spell)
+    {
+        Happening paid = FightEvent.Paid(who, action, movement, wakfu, spell);
+        foreach (Moment moment in new[] { Moment.BeforeWorkingOut, Moment.BeforeDoing, Moment.AfterDoing, Moment.AfterAll })
+            Raise(paid, moment);
+    }
+
+    /// <summary>Sets off all that was waiting for something, and takes away what lasted only until then.</summary>
+    internal void Raise(Happening what, Moment moment)
+    {
+        if (what.Effect?.Has(EffectMark.Silent) == true)
+            return;
+        bool quiet = what.Effect is { } effect && (effect.Quiet || effect.Has(EffectMark.Quiet));
+        List<Lasting> ended = [], ready = [];
+        foreach (Lasting each in Holders.SelectMany(fighter => fighter.Lasting))
+        {
+            if (each.Holder.Gone || each.Effect == what.Effect || (quiet && !each.Effect.Has(EffectMark.AlwaysSetOff)) || !Concerns(each, what))
+                continue;
+            if (moment is Moment.AfterDoing or Moment.Event && (Meets(each.Effect, 2, what) || (each.State?.EndedBy.Any(what.Ids.Contains) ?? false)))
+                ended.Add(each);
+            if (each.Waits && Meets(each.Effect, (int)moment, what))
+                ready.Add(each);
+        }
+
+        foreach (Lasting each in ended)
+            TakeAway(each);
+        foreach (Lasting each in ready.OrderByDescending(each => each.Effect.Priority).ThenBy(each => each.Effect.Id).ThenBy(each => each.Uid))
+            if (!each.Holder.Gone && each.Holder.Lasting.Contains(each))
+                SetOff(each, what);
+    }
+
+    private static bool Meets(SpellEffect effect, int list, Happening what) =>
+        effect.Triggers.ElementAtOrDefault(list) is { Count: > 0 } ids && ids.Any(what.Ids.Contains);
+
+    private static bool Concerns(Lasting waiting, Happening what) => what.ToAll || waiting.Effect.Listens switch
+    {
+        TriggerListener.Caster => what.Caster == waiting.Holder,
+        TriggerListener.Anybody => true,
+        _ => what.Target == waiting.Holder,
+    };
+
+    private void SetOff(Lasting waiting, Happening what)
+    {
+        Fighter? target = waiting.Effect.HitsWhenSetOff switch
+        {
+            TriggerRole.Holder => waiting.Holder,
+            TriggerRole.Other => waiting.Caster,
+            TriggerRole.OutsideCaster => what.Caster,
+            TriggerRole.OutsideTarget => what.OutsideTarget,
+            _ => waiting.Target,
+        };
+        Fighter? caster = waiting.Effect.CastsWhenSetOff switch
+        {
+            TriggerRole.Holder => waiting.Holder,
+            TriggerRole.Other => waiting.Target,
+            TriggerRole.OutsideCaster => what.Caster,
+            TriggerRole.OutsideTarget => what.OutsideTarget,
+            _ => waiting.Caster,
+        };
+        bool onCell = target is null && what.Aimed is not null && EffectAction.IsOnCells(waiting.Effect);
+        (int, long, long) goingOn = (waiting.Effect.Id, caster?.Id ?? 0, target?.Id ?? 0);
+        if (Over || caster is null || caster.Gone || target?.Gone == true || target is null && !onCell
+            || waiting.Run is null || waiting.Times > 0 && waiting.Pending >= waiting.Times
+            || _setOff >= MostSetOff || !_goingOn.Add(goingOn))
+            return;
+        _setOff++;
+        waiting.Pending++;
+        try
+        {
+            if (waiting.Run.SetOff(waiting, caster, target, what) && waiting.Times > 0 && --waiting.Times == 0)
+                TakeAway(waiting);
+        }
+        finally
+        {
+            waiting.Pending--;
+            _goingOn.Remove(goingOn);
+        }
+    }
+}

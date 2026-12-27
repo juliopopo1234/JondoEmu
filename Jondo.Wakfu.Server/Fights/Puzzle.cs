@@ -1,0 +1,54 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Server.Data;
+
+namespace Jondo.Wakfu.Server.Fights;
+
+/// <summary>How a fight of a story is.</summary>
+/// <param name="Health">What the first of them lasts; 0 is what its kind does.</param>
+/// <param name="Rounds">After how many rounds it is won by whoever is still there; 0 is never.</param>
+/// <param name="Damage">How much damage wins it; 0 is any that leaves nobody.</param>
+public readonly record struct Ordeal(int Health, int Rounds, long Damage);
+
+/// <summary>A game which the client plays as a fight: pushing crates onto some cells, or fetching things and coming back with them.</summary>
+/// <param name="Start">Where the player begins: x, y and altitude. The ground is that of the same altitude around.</param>
+public sealed record Puzzle(IReadOnlyList<int> Start)
+{
+    /// <summary>The kind of the crates, or of whatever is in the way, and where they are at first.</summary>
+    public int Crate { get; init; }
+    public IReadOnlyList<IReadOnlyList<int>> Crates { get; init; } = [];
+
+    /// <summary>The cells that all have to end with a crate on.</summary>
+    public IReadOnlyList<IReadOnlyList<int>> Targets { get; init; } = [];
+
+    /// <summary>The cells where there is something to pick up with the spell of the game, before coming back to where it began.</summary>
+    public IReadOnlyList<IReadOnlyList<int>> Fetch { get; init; } = [];
+
+    /// <summary>The states of the client the player is in, with their levels: what gives it the spells of the game instead of its own, or its air.</summary>
+    public IReadOnlyList<IReadOnlyList<int>> States { get; init; } = [];
+
+    /// <summary>The same for whoever is in the way. When there is nowhere to push it and nothing to fetch, the game is to get rid of it.</summary>
+    public IReadOnlyList<IReadOnlyList<int>> CrateStates { get; init; } = [];
+
+    /// <summary>Whether it runs away from the player, after doing whatever it can to it.</summary>
+    public bool Flees { get; init; }
+
+    internal bool IsCatching => Targets.Count + Fetch.Count == 0;
+
+    /// <summary>What marks the cells, among the areas of the client; 0 is nothing.</summary>
+    public int Mark { get; init; }
+
+    /// <summary>The middle of all there is in it.</summary>
+    internal (int X, int Y) Centre
+    {
+        get
+        {
+            List<IReadOnlyList<int>> all = [Start, .. Crates, .. Targets, .. Fetch];
+            return ((all.Min(cell => cell[0]) + all.Max(cell => cell[0])) / 2, (all.Min(cell => cell[1]) + all.Max(cell => cell[1])) / 2);
+        }
+    }
+
+    /// <summary>The client asks for a row of its own that leaves something; this one says nothing of it.</summary>
+    internal static readonly SpellEffect Marking = new(183429, EffectAction.LeaveThing, 0);
+
+    internal static Cell At(IReadOnlyList<int> cell) => new(cell[0], cell[1], (short)cell[2]);
+}

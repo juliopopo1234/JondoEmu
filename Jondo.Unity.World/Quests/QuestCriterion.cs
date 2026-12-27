@@ -290,6 +290,13 @@ namespace Jondo.Unity.World.Quests
         }
 
         /// <summary>
+        /// The moment the age of an item or a criminal's return is judged at: now, moved by
+        /// <see cref="ClockShift"/>. Only the reading moves, never the date an item is stamped with,
+        /// so a wait can be tested by moving the clock and putting it back.
+        /// </summary>
+        public static DateTimeOffset Now => DateTimeOffset.UtcNow + ClockShift;
+
+        /// <summary>
         /// Moves the default clock so that it reads <paramref name="parisTime"/> on Paris's clock
         /// now, and keeps ticking from there. Throws <see cref="ArgumentException"/> for an hour
         /// Paris skips when the clocks go forward.
@@ -510,6 +517,15 @@ namespace Jondo.Unity.World.Quests
                     if (_facts.Count("PO", item, "") == 0) return false;
                     long? days = _facts.Count(op, item, "");
                     return days.HasValue ? Compare(days.Value, comparison, first) : null;
+                }
+
+                // «MK>205259265,306,0»: more than none of the characters of that map stand on that cell,
+                // the plates that bring the Qilin of «Sacred Lands» (2157). The cell goes as the flag.
+                if (op == "MK" && values.Count >= 3)
+                {
+                    if (!long.TryParse(values[2], out long standing)) return null;
+                    long? there = _facts.Count(op, first, values[1]);
+                    return there.HasValue ? Compare(there.Value, comparison, standing) : null;
                 }
 
                 if (values.Count >= 2)

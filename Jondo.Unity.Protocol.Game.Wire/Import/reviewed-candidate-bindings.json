@@ -94,7 +94,7 @@
         "old": "GuildLogBook.OnValidBulletin; maintained legacy SetBulletinAsync",
         "new": "Live 3.8.2.5 Guild journal edit / validate action"
       },
-      "evidence": "Live GUI action on 2026-12-12 sends jjc, request UID -1, with exact UTF-8 test text at field 1 (traffic log 15:33:51.542). Legacy jik field 1 is the maintained bulletin text. Unreviewed field 2 stays raw in both profiles. See Rapports/Tests-Jeu-20261212."
+      "evidence": "Live GUI action on 2026-12-12 sends jjc, request UID -1, with exact UTF-8 test text at field 1 (traffic log 15:33:51.542). Legacy jik field 1 is the maintained bulletin text. Unreviewed field 2 stays raw in both profiles."
     }
   ]
 }

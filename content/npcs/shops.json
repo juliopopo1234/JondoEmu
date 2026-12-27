@@ -63,6 +63,15 @@
     "purchaseConditions": "An optional item criterion gates both catalogue visibility and purchase, scoped to that vendor."
   },
   "shops": [
+    {
+      "npc": 7913,
+      "items": [{"gid": 33665}, {"gid": 33614}, {"gid": 33670}, {"gid": 33671}],
+      "why": "Champion of the Dragons, Village Zaap [-2,0]. Only the two appearances and two emotes with confirmed prices. See docs/emerald-replay.md."
+    },
+    {"npc": 314, "currency": 0, "source": "https://matrix-hub.app/dofus/quetes/au-service-de-danathor", "items": [{"gid": 1732, "price": 6}]},
+    {"npc": 6571, "currency": 0, "source": "https://www.dofuspourlesnoobs.com/la-danse-de-la-dissonance.html", "items": [{"gid": 26059, "price": 2000}]},
+    {"npc": 6572, "currency": 0, "source": "https://www.dofuspourlesnoobs.com/la-danse-de-la-dissonance.html", "items": [{"gid": 26061, "price": 2000}]},
+    {"npc": 6221, "currency": 0, "source": "https://www.dofuspourlesnoobs.com/un-vrai-petit-garcon.html", "items": [{"gid": 25281, "price": 20}]},
     {"npc": 1524, "currency": 12838, "items": [{"gid": 29476, "price": 100}], "why": "DPLN Île de Nowel, Récompenses et Cosmétiques. Confirmed offers only. Each title costs 100 of the corresponding chocolate coin. Gluciol also offers the Hirsute pattern after Des chants de Nowel and Gowelan after all three special achievements."},
     {"npc": 1525, "currency": 12839, "items": [{"gid": 29477, "price": 100}], "why": "DPLN Île de Nowel, Récompenses et Cosmétiques. Confirmed offers only. Each title costs 100 of the corresponding chocolate coin. Gluciol also offers the Hirsute pattern after Des chants de Nowel and Gowelan after all three special achievements."},
     {"npc": 1526, "currency": 12840, "items": [{"gid": 29478, "price": 100}, {"gid": 20669, "price": 100, "criterion": "OA=2005"}, {"gid": 29456, "price": 200, "criterion": "OA=6271&OA=6272&OA=6273"}], "why": "DPLN Île de Nowel, Récompenses et Cosmétiques. Confirmed offers only. Each title costs 100 of the corresponding chocolate coin. Gluciol also offers the Hirsute pattern after Des chants de Nowel and Gowelan after all three special achievements."},
@@ -308,6 +317,14 @@
         {"gid": 20214, "price": 30, "criterion": "Qa=2049&Qo=14648&(PJ>2,199|PJ>24,199|PJ>26,199|PJ>28,199|PJ>36,199)"}
       ],
       "why": "Papy Propre, the grocery of Frigost [-77,-45]: the cursed snowflake of «S'armer contre le destin» (2049) for 30 ice kamas, to whoever has a gathering job at level 200 (Dofus pour les noobs). INFERRED: only while the quest asks for it. The rest of his goods is not known."
+    },
+    {
+      "npc": 1381,
+      "currency": 11196,
+      "items": [
+        {"gid": 28248, "price": 20, "criterion": "Qf=611"}
+      ],
+      "why": "Mamie Rexpress (1381, Translations name in quest 611) at Frigost [-77,-45]: Will Killson's Dagger (28248) for 20 ice kamas once «Le travail c'est la santé» (611) is finished (Dofus pour les noobs, «Qui nous protège du protecteur ?», 2488); Brumario's line 54498 sends to the burg for it. Her other goods are not part of this row."
     },
     {
       "npc": 2002,
@@ -1208,6 +1225,10 @@
         {
           "gid": 6670,
           "price": 300
+        },
+        {
+          "gid": 25305,
+          "price": 2000
         }
       ]
     },
@@ -1648,6 +1669,7 @@
     {
       "npc": 4344,
       "items": [
+        {"gid": 21747, "price": 1000, "criterion": "Qa=2101&Qo>15317&Qo=15318"},
         {"gid": 1459, "price": 5},
         {"gid": 1460, "price": 10},
         {"gid": 1468, "price": 100}
@@ -1861,6 +1883,9 @@
       "currency": 0,
       "items": [
         {
+          "gid": 23543, "price": 100
+        },
+        {
           "criterion": "Qf=2159",
           "gid": 24145,
           "price": 2000
@@ -1909,6 +1934,7 @@
     },
     {"npc": 2960, "currency": 17019, "source": "https://www.dofuspourlesnoobs.com (Rencontres d'un soir)", "items": [{"gid": 20960, "price": 4, "criterion": "Ps=1&((Pr>3&Pr<7)|(Pr>8&Pr<12)|(Pr>14&Pr<18))"}], "why": "The militia merchant of Bonta: the Aziz feather for four Alitons each, once 2075 has been told of, «uniquement si vous avez au moins atteint l'ordre 3 dans votre alignement». INFERRED: that is the third rank of any of the city's orders or a later one (Alignments.Progression's numbers). The rest of his stock is not known."},
     {"npc": 2961, "currency": 17019, "source": "https://www.dofuspourlesnoobs.com (Rencontres d'un soir)", "items": [{"gid": 20960, "price": 4, "criterion": "Ps=2&((Pr>20&Pr<24)|(Pr>25&Pr<29)|(Pr>30&Pr<34))"}], "why": "The militia merchant of Brakmar: the Aziz feather for four Alitons each, once 2075 has been told of, «uniquement si vous avez au moins atteint l'ordre 3 dans votre alignement». INFERRED: that is the third rank of any of the city's orders or a later one (Alignments.Progression's numbers). The rest of his stock is not known."},
-    {"npc": 5549, "extends": true, "items": [{"gid": 34577}], "why": "Client 3.8: the Dofus seller («Dofus y prismaraditas»), whose 54 items are measured in datos/npc_shops.json, also sells the Dofus that version brings, the Dofus de la Fuente (34577), at the price of the others. The 3.6 client has no such item and its server leaves it out."}
+    {"npc": 5549, "extends": true, "items": [{"gid": 34577}], "why": "Client 3.8: the Dofus seller («Dofus y prismaraditas»), whose 54 items are measured in datos/npc_shops.json, also sells the Dofus that version brings, the Dofus de la Fuente (34577), at the price of the others. The 3.6 client has no such item and its server leaves it out."},
+    {"npc": 5643, "items": [{"gid": 23337, "price": 1000}], "why": "Quest 2157, objective 16646: the prayer paper, 1000 kamas (https://www.dofuspourlesnoobs.com/presence-d-esprits.html)."}
   ]
 }

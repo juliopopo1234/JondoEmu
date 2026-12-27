@@ -1,0 +1,15 @@
+{
+  "about": "Ours: Bilbiza: the call of the new shores and the Jellix Show.",
+  "welcomes": [
+    {"world": 527, "until": 0, "deed": {"quests": [1512]}},
+    {"world": 527, "until": 0, "deed": {"quests": [1510]}},
+    {"world": 458, "until": 0, "deed": {"quests": [1272]}}
+  ],
+  "goals": {
+    "2826": {"world": 458},
+    "2830": {"world": 458}
+  },
+  "snares": [
+    {"world": 553, "x": 15, "y": -43, "reach": 6, "when": "IsAchievementRunning(1272) and not IsAchievementObjectiveComplete(2402)", "deed": {"fight": 2535, "won": {"goals": [2402]}}}
+  ]
+}

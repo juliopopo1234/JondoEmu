@@ -15,12 +15,14 @@ namespace Jondo.Unity.Launcher.UI
 
         public static string Name(Language i, GameVersion game) => game == GameVersion.Stable
             ? T(i, "Estable", "Stable", "Stable", "Estável")
+            : game.IsWakfu ? "Wakfu"
             : game.IsFlash ? T(i, "Clásica", "Classic", "Classique", "Clássica")
             : T(i, "Experimental", "Experimental", "Expérimentale", "Experimental");
 
         /// <summary>What it is in two words, beside its number.</summary>
         public static string Tagline(Language i, GameVersion game) => game == GameVersion.Stable
             ? T(i, "la más completa", "the most complete", "la plus complète", "a mais completa")
+            : game.IsWakfu ? T(i, "otro juego, misma cuenta", "another game, same account", "un autre jeu, même compte", "outro jogo, mesma conta")
             : game.IsFlash ? T(i, "el cliente Flash", "the Flash client", "le client Flash", "o cliente Flash")
             : T(i, "nueva raza y mapas", "new class and maps", "nouvelle classe et cartes", "nova classe e mapas");
 
@@ -30,10 +32,14 @@ namespace Jondo.Unity.Launcher.UI
 
         /// <summary>What to know before choosing it; empty for the usual one.</summary>
         public static string Note(Language i, GameVersion game) => game == GameVersion.Stable ? "" :
-            game.IsFlash ? T(i, "En construcción: se entra, se camina y se habla; aún no hay PNJ, monstruos ni combates. Tus cuentas son las mismas; los personajes van aparte. El cliente pide tu cuenta y contraseña.",
-                                "Under construction: you can log in, walk and talk; there are no NPCs, monsters or fights yet. Your accounts are the same; the characters are separate. The client asks for your account and password.",
-                                "En construction : on peut entrer, marcher et parler ; pas encore de PNJ, de monstres ni de combats. Tes comptes sont les mêmes ; les personnages sont à part. Le client demande ton compte et ton mot de passe.",
-                                "Em construção: dá para entrar, andar e conversar; ainda não há NPCs, monstros nem combates. Suas contas são as mesmas; os personagens são separados. O cliente pede sua conta e senha.") :
+            game.IsFlash ? T(i, "En construcción: hay PNJ, misiones, monstruos, mazmorras, combates, zaaps, tiendas, grupos e intercambios; aún falta contenido. Tus cuentas son las mismas; los personajes van aparte. El cliente pide tu cuenta y contraseña.",
+                                "Under construction: NPCs, quests, monsters, dungeons, fights, zaaps, shops, parties and trades are in; some content is still missing. Your accounts are the same; the characters are separate. The client asks for your account and password.",
+                                "En construction : PNJ, quêtes, monstres, donjons, combats, zaaps, boutiques, groupes et échanges sont là ; il manque encore du contenu. Tes comptes sont les mêmes ; les personnages sont à part. Le client demande ton compte et ton mot de passe.",
+                                "Em construção: já há NPCs, missões, monstros, masmorras, combates, zaaps, lojas, grupos e trocas; ainda falta conteúdo. Suas contas são as mesmas; os personagens são separados. O cliente pede sua conta e senha.") :
+            game.IsWakfu ? T(i, "Versión experimental básica: personajes, Incarnam y el resto de mundos, zaaps, algunos PNJ, monstruos, combates por turnos con hechizos y experiencia; aún no hay misiones, objetos, oficios ni mazmorras. Tus cuentas son las mismas; los personajes van aparte.",
+                                "A basic experimental version: characters, Incarnam and the other worlds, zaaps, a few NPCs, monsters, turn-based fights with spells and experience; there are no quests, items, professions or dungeons yet. Your accounts are the same; the characters are separate.",
+                                "Version expérimentale de base : personnages, Incarnam et les autres mondes, zaaps, quelques PNJ, monstres, combats au tour par tour avec sorts et expérience ; pas encore de quêtes, d'objets, de métiers ni de donjons. Tes comptes sont les mêmes ; les personnages sont à part.",
+                                "Versão experimental básica: personagens, Incarnam e os outros mundos, zaaps, alguns NPCs, monstros, combates por turnos com feitiços e experiência; ainda não há missões, itens, profissões nem masmorras. Suas contas são as mesmas; os personagens são separados.") :
             T(i, "En pruebas: algunas cosas pueden fallar. Tus cuentas son las mismas; los personajes van aparte.",
                  "Being tried out: some things may fail. Your accounts are the same; the characters are separate.",
                  "En test : certaines choses peuvent échouer. Tes comptes sont les mêmes ; les personnages sont à part.",

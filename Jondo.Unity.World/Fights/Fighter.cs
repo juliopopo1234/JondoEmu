@@ -409,6 +409,8 @@ namespace Jondo.Unity.World.Fights
         /// fighter's f8 -- and not as a monster.
         /// </summary>
         public int CompanionId { get; set; }
+        public long CompanionOwnerId { get; set; }
+        public long CompanionOwner => CompanionOwnerId != 0 ? CompanionOwnerId : DrivenBy;
 
         public bool IsCompanion => CompanionId != 0;
 
@@ -611,8 +613,9 @@ namespace Jondo.Unity.World.Fights
         /// </summary>
         /// <remarks>
         /// A share put on him never kills: Último Aliento's "-50% de vitalidad máxima" is a share
-        /// of a life above zero, and leaves him at one point at the least (Buff.ShareOfLife). A
-        /// flat loss does, and so does life he was given and loses again.
+        /// of a life above zero, and leaves him at one point at the least (Buff.ShareOfLife) --
+        /// unless 2845's shares have come to the whole of it (EffectSupport.VitalityPercentLoss).
+        /// A flat loss does, and so does life he was given and loses again.
         /// </remarks>
         private void MoveLife(int delta, long by, bool canKill)
         {

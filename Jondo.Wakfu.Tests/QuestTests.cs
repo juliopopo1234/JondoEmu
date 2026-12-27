@@ -1,0 +1,151 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Protocol.Wire;
+using Jondo.Wakfu.Server;
+using Jondo.Wakfu.Server.Characters;
+using Jondo.Wakfu.Server.Data;
+using Jondo.Wakfu.Server.Quests;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Tests;
+
+/// <summary>The quests of the client with our own content for them.</summary>
+public sealed class QuestTests : IAsyncLifetime
+{
+    private const byte Channel = 2, WorldChannel = 3;
+    private const int Meeting = 5568, House = 895, Level10 = 60_000;
+
+    private readonly CharacterStore _store = new();
+    private WakfuServer _server = null!;
+
+    public Task InitializeAsync()
+    {
+        _server = new WakfuServer(new WakfuSettings { Port = 0 }, new FakeAccounts(), _store.Storage, _ => { });
+        if (MapTests.Client is { } client)
+            _server.UseClient(client);
+        _server.Start();
+        return Task.CompletedTask;
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        _store.Dispose();
+    }
+
+    private static QuestBook Book(string client) => new(Quest.All(client), Quest.Variables(client), QuestContent.Load(new WakfuSettings().ContentFolder));
+
+    [Fact]
+    public void Our_content_only_speaks_of_what_the_client_has()
+    {
+        if (MapTests.Client is not { } client)
+            return;
+        QuestBook book = Book(client);
+        IReadOnlyDictionary<int, Monster> kinds = Monster.All(client);
+        IReadOnlyDictionary<int, Item> items = new ItemBook(client).Items;
+        HashSet<int> replies = [.. Dialog.All(client).Values.SelectMany(dialog => dialog.Replies).Select(reply => reply.Id)];
+        Assert.True(book.Quests.Count > 3000 && book.Content.Goals.Count > 2000);
+        Assert.All(book.Content.Goals, goal =>
+        {
+            Assert.Contains(goal.Key, book.Goals.Keys);
+            Assert.All(goal.Value.Talk.Concat(goal.Value.Kill), kind => Assert.Contains(kind, kinds.Keys));
+            Assert.All(goal.Value.Items.Keys.Concat(goal.Value.Make), item => Assert.Contains(item, items.Keys));
+            Assert.True(goal.Value.Quest == 0 || book.Quests.ContainsKey(goal.Value.Quest));
+            Assert.True(goal.Value.Reach == 0 || book.Goals[goal.Key].Places.Count > 0);
+        });
+        Assert.All(book.Content.Starts, start => Assert.True(replies.Contains(start.Key) && (start.Value == 0 || book.Quests.ContainsKey(start.Value))));
+        Assert.All(book.Content.Ends, end => Assert.True(replies.Contains(end.Key) && (end.Value == 0 || book.Goals.ContainsKey(end.Value))));
+    }
+
+    [Fact]
+    public void Some_quests_are_new_again_each_day_or_after_a_rest()
+    {
+        DateTimeOffset monday = new(2026, 1, 5, 0, 0, 0, TimeSpan.Zero);
+        var daily = new Quest(1, 1, true, false, "", [], []) { Repeats = true, Period = TimeSpan.FromDays(1), PeriodsFrom = monday.AddDays(-400) };
+        DateTimeOffset given = monday.AddHours(20), done = monday.AddHours(21);
+        Assert.False(daily.IsReadyAgain(given, done, monday.AddHours(23)));
+        Assert.True(daily.IsReadyAgain(given, done, monday.AddHours(25)));
+        Assert.False(daily.IsTooLate(given, monday.AddHours(23)));
+        Assert.True(daily.IsTooLate(given, monday.AddHours(25)));
+        Assert.False((daily with { Repeats = false }).IsReadyAgain(given, done, monday.AddDays(9)));
+
+        var rests = new Quest(1, 1, true, false, "", [], []) { Repeats = true, Rests = TimeSpan.FromHours(1), Lasts = TimeSpan.FromDays(4) };
+        Assert.False(rests.IsReadyAgain(given, done, done.AddMinutes(59)));
+        Assert.True(rests.IsReadyAgain(given, done, done.AddMinutes(60)));
+        Assert.True(rests.IsTooLate(given, given.AddDays(5)));
+    }
+
+    [Fact]
+    public async Task The_first_quest_begins_in_its_house_and_goes_on_by_talking_and_leaving()
+    {
+        if (MapTests.Client is null)
+            return;
+        _store.Add(new WakfuCharacter(0, 3, "Belnador", 8, [1, 2], new Place(House, 0, 1, 0)) { Experience = Level10, IsNew = false });
+        long id = _store.Of(3).Single().Id;
+        (FakeClient client, _) = await FakeClient.ArriveAsync(_server.Port, "one");
+        using FakeClient me = client;
+        await me.SayAsync("CharacterSelectionRequest", Channel, new WireWriter().Long(id).LongText("Belnador").ToArray());
+        await me.WaitForAsync("EnterWorld");
+        await me.SayAsync("PlayerLanguage", WorldChannel, "en"u8.ToArray());
+        WireReader started = await me.WaitForAsync("QuestStarted");
+        Assert.Equal((id, Meeting), (started.Long(), started.Int()));
+
+        const int welcome = 7115, last = 7118;
+        long mammy = -1_000_001 - NpcContent.Load(new WakfuSettings().ContentFolder).Npcs.Index().First(npc => npc.Item.World == House).Index;
+        await me.SayAsync("NpcActionRequest", WorldChannel, new WireWriter().Long(mammy).Long(1).ToArray());
+        Assert.Equal(welcome, (await me.WaitForAsync("DialogOpen")).Int());
+        foreach (var (dialog, reply, next) in new[] { (welcome, 15205, 7116), (7116, 15208, 7117), (7117, 15209, last), (last, 15210, DialogStep.End) })
+        {
+            await me.SayAsync("DialogReplyRequest", WorldChannel, new WireWriter().Int(dialog).Int(reply).ToArray());
+            Assert.Equal(next, (await me.WaitForAsync("DialogStep")).Int());
+        }
+
+        WireReader goal = await me.WaitForAsync("QuestGoalDone");
+        Assert.Equal((id, 11508), (goal.Long(), goal.Int()));
+        QuestLog log = _store.Storage.Quests.Of(id);
+        Assert.True(log.Started.ContainsKey(Meeting) && log.Goals.Contains(11508) && log.Followed.Contains(Meeting));
+    }
+
+    [Fact]
+    public void Things_of_the_world_say_which_goals_they_are_for()
+    {
+        var step = new ActivableStep(ActivableEffect.Script, "IsAchievementRunning(12) and !IsAchievementObjectiveComplete(34) and not  IsAchievementObjectiveComplete(56) and IsAchievementObjectiveComplete(78)", []);
+        Assert.Equal([34, 56], step.Goals);
+        if (MapTests.Client is not { } client)
+            return;
+        QuestBook book = Book(client);
+        IReadOnlyDictionary<int, Activable> all = Activable.All(client);
+        List<int> goals = [.. all.Values.SelectMany(each => each.Actions).SelectMany(action => action.Groups).SelectMany(group => group.Steps).SelectMany(each => each.Goals).Distinct()];
+        Assert.True(all.Count > 1000 && goals.Count(book.Goals.ContainsKey) > 400, $"{all.Count} things, {goals.Count} goals");
+        Assert.All(goals.Intersect(book.Content.Goals.Keys), goal => Assert.True(book.Content.Goals[goal].Reach == 0, $"{goal} is also done by getting near"));
+        IReadOnlyDictionary<int, LootList> lists = LootList.All(client);
+        Assert.Contains(lists.Values, list => list.Entries.Any(entry => entry.Rate is > 0 and <= 1));
+    }
+
+    [Fact]
+    public async Task A_grave_is_honoured_by_using_it()
+    {
+        const int spirits = 2142, soldier = 4236;
+        const short honour = 561;
+        if (MapTests.Client is not { } folder)
+            return;
+        WorldElement grave = new WorldElements(folder).Of(527).Values.First(element => element.Kind == ElementKind.Activable && Math.Max(Math.Abs(element.X - 24), Math.Abs(element.Y - 113)) <= 1);
+        _store.Add(new WakfuCharacter(0, 3, "Belnador", 8, [1, 2], new Place(527, 25, 115, 0)) { Experience = 25 * Level10, IsNew = false });
+        long id = _store.Of(3).Single().Id;
+        (FakeClient client, _) = await FakeClient.ArriveAsync(_server.Port, "one");
+        using FakeClient me = client;
+        await me.SayAsync("CharacterSelectionRequest", Channel, new WireWriter().Long(id).LongText("Belnador").ToArray());
+        await me.WaitForAsync("EnterWorld");
+        await me.SayAsync("PlayerLanguage", WorldChannel, "en"u8.ToArray());
+        int started;
+        do
+        {
+            WireReader quest = await me.WaitForAsync("QuestStarted");
+            quest.Long();
+            started = quest.Int();
+        } while (started != spirits);
+
+        await me.SayAsync("ElementActionRequest", WorldChannel, new WireWriter().Long(grave.Id).Short(honour).Short(0).ToArray());
+        WireReader goal = await me.WaitForAsync("QuestGoalDone");
+        Assert.Equal((id, soldier), (goal.Long(), goal.Int()));
+    }
+}

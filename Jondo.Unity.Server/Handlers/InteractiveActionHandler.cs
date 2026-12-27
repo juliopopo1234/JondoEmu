@@ -56,6 +56,13 @@ namespace Jondo.Unity.Server.Handlers
                 if (action.Kind == InteractiveActionKind.PassageMarker) return;
                 elementId = interactive.Element.Id;
             }
+            if (mapId == PandamoniumRitual.Map && elementId == PandamoniumRitual.Statue
+                && PandamoniumRitual.Refusal(session, DateTimeOffset.UtcNow) is { } message)
+            {
+                await session.SendAsync(new TextInformationEvent(TextInformationType.TextInformationMessage,
+                    InfoMessages.FreeText, [CommandTexts.Get(session.State.Language, message)]));
+                return;
+            }
             if (resolved && action.Kind == InteractiveActionKind.Offering)
             {
                 await OfferingHandler.UseAsync(session, interactive, action);
@@ -131,6 +138,7 @@ namespace Jondo.Unity.Server.Handlers
             }
 
             if (await VulkaniaShells.TryGatherAsync(session, mapId, elementId)) return;
+            if (await AerafalAuspices.TryUseAsync(session, mapId, elementId)) return;
 
             // A configured encounter harvest owns its click before any quest/scenery credit.
             if (await ScriptedElementHarvests.TryUseAsync(session, mapId, elementId)) return;
@@ -140,7 +148,7 @@ namespace Jondo.Unity.Server.Handlers
             if (await LinkedPlateCircuits.TryUseAsync(session, mapId, elementId)) return;
 
             var lectura = Readables.Of(mapId, elementId);
-            var said = InteractiveMessages.Of(mapId, elementId);
+            var said = InteractiveMessages.Of(mapId, elementId)?.ForPlayer(c => ItemCriteria.Holds(c));
             // A quest interior can share an owned house's street door (1730).
             // Only Enter can inspect the lock or return to the quest map.
             // Let the usual instance and owner checks handle all other uses.
@@ -321,6 +329,16 @@ namespace Jondo.Unity.Server.Handlers
             // Something that only speaks (InteractiveMessages): a tombstone's epitaph, a statue, the
             // hourglass that sends you back out. After the quests, which take the element first when
             // it is one of their objectives; as the official server does it: in use, then the message.
+            // The bowl on Zamodasse can grant a key or lead to the red zaap.
+            // Keep the handout first when both are eligible.
+            if (said is { Gives.Length: > 0, Criterion.Length: > 0 }
+                && !ItemCriteria.Holds(said.Criterion)
+                && TeleportManager.TryGet(mapId, elementId, out var passage)
+                && passage.Criterion.Length > 0 && ItemCriteria.Holds(passage.Criterion))
+            {
+                await TeleportHandler.UseAsync(session, elementId, action.SkillId);
+                return;
+            }
             if (said != null)
             {
                 if (said.DepositMark != 0)
@@ -429,7 +447,7 @@ namespace Jondo.Unity.Server.Handlers
                     await AlmanaxTempleHandler.UseAsync(session, interactive.Element, interactive.Type, action.SkillId);
                     break;
                 case InteractiveActionKind.Transport:
-                    await TransportTravelHandler.OpenAsync(session, interactive.Element, action.SkillId);
+                    await TransportTravelHandler.RideAsync(session, interactive.Element, action.SkillId);
                     break;
                 case InteractiveActionKind.Bin:
                     await BinHandler.OpenAsync(session, interactive.Element.Id, action.SkillId);

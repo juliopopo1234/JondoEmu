@@ -234,6 +234,9 @@ namespace Jondo.Unity.Server.Managers
             /// it had not been seen.
             /// </remarks>
             public const int MaxWrittenGrades = 6;
+
+            /// <summary>A room explicitly sets this grade even when the same monster scales in the boss fight.</summary>
+            public bool FixedGrade { get; set; }
             public int Level { get; set; }
         }
 
@@ -600,6 +603,7 @@ namespace Jondo.Unity.Server.Managers
                                 group.Members.RemoveRange(size, group.Members.Count - size);
                                 incarnamTrimmed++;
                             }
+                            TryOsatopiaWild(mapId, group);
                         }
 
                         if (!_mapMobs.ContainsKey(mapId))
@@ -820,6 +824,29 @@ namespace Jondo.Unity.Server.Managers
             if (cell is int seeded && !MapManager.IsCellWalkable(room, seeded)) cell = null;
             // An adventure room (AdventureMode): its monsters and its boss at their adventure grade.
             bool adventure = AdventureMode.IsAdventureMap(room);
+            if (dungeon.Lineups.TryGetValue(room, out var lineup))
+            {
+                var ordered = new List<MobMember>();
+                foreach (var (monster, grade) in lineup)
+                {
+                    if (!_monsters.TryGetValue(monster, out var data) || grade < 1 || grade > data.Grades.Count)
+                    {
+                        Console.WriteLine($"[Dungeon] Room {room} needs monster {monster} at grade {grade}.");
+                        return null;
+                    }
+                    ordered.Add(new MobMember { Monster = data, GradeIndex = grade - 1,
+                        Level = data.Grades[grade - 1].Level, FixedGrade = true });
+                }
+                if (ordered.Count == 0) return null;
+                return new MobGroup
+                {
+                    MobId = id,
+                    CellId = cell ?? MiddleOfTheFloor(room),
+                    Members = ordered,
+                    Modular = true,
+                    Sizes = dungeon.Sizes.TryGetValue(room, out var count) ? count : new[] { ordered.Count },
+                };
+            }
             if (dungeon.AloneRooms.TryGetValue(room, out var alone))
             {
                 var them = alone.Where(m => _monsters.TryGetValue(m, out var d) && d.Grades.Count > 0)
@@ -1305,7 +1332,7 @@ namespace Jondo.Unity.Server.Managers
         /// </summary>
         private static MobMember ForParty(MobMember member, int fighters)
         {
-            if (member.Monster == null
+            if (member.FixedGrade || member.Monster == null
                 || AdventureMode.AdventureGradeIndex(member.Monster) == member.GradeIndex
                 || MonsterPartyGrades.GradeFor(member.Monster.Id, fighters, AdventureMode.PartyGrades(member.Monster)) is not int grade
                 || grade == member.GradeIndex)
@@ -1553,6 +1580,11 @@ namespace Jondo.Unity.Server.Managers
             var map = MapManager.GetMapInfo(mapId);
             if (map == null) return new List<int>();
 
+            // The temporary wild slot must not be sampled twice, or become the only
+            // permanent resident of a small area. Draw its regular residents first.
+            if (_incarnam.Contains(mapId) && OsatopiaSeason.WildArea(map.SubAreaId)
+                && !DungeonManager.IsRoom(mapId) && _subareaRosters.TryGetValue(OsatopiaSeason.Habitat(map.SubAreaId), out var regular))
+                return regular.Where(id => id != OsatopiaSeason.Wild && _monsters.ContainsKey(id)).ToList();
             if (_bySubArea.TryGetValue(map.SubAreaId, out var vecinos)) return vecinos;
 
             var salida = new List<int>();
@@ -1663,7 +1695,35 @@ namespace Jondo.Unity.Server.Managers
                 });
             }
 
+            if (_incarnam.Contains(mapId)) TryOsatopiaWild(mapId, group);
             return group.Members.Count == 0 ? null : group;
+        }
+
+        // Applied only to ordinary groups, after sizing and before any written
+        // or quest-specific groups. No mutation of MapMobs or of a spawned group.
+        private static void TryOsatopiaWild(long mapId, MobGroup group)
+        {
+            if (!OsatopiaSeason.Enabled || DungeonManager.IsRoom(mapId)
+                || !_monsters.TryGetValue(OsatopiaSeason.Wild, out var wild)) return;
+            var map = MapManager.GetMapInfo(mapId);
+            if (map == null || !OsatopiaSeason.WildArea(map.SubAreaId)
+                || !_subareaRosters.TryGetValue(OsatopiaSeason.Habitat(map.SubAreaId), out var regular)) return;
+            RollOsatopiaWild(group, regular, wild, _rand.Next);
+        }
+
+        // Jondo gives every species one ticket per normal slot. This is a local
+        // spawn policy, independent of the historical 50% capture roll on victory.
+        internal static void RollOsatopiaWild(MobGroup group, IReadOnlyList<int> regular,
+                                              MonsterData wild, Func<int,int> next)
+        {
+            if (group.QuestSpawn || regular.Count == 0 || wild.Id != OsatopiaSeason.Wild
+                || wild.Grades.Count == 0 || group.Members.Any(m => m.Monster.Id == wild.Id)) return;
+            for (int i = 0; i < group.Members.Count; i++)
+            {
+                var member = group.Members[i];
+                if (!regular.Contains(member.Monster.Id) || next(regular.Count + 1) != 0) continue;
+                group.Members[i] = MemberAt(wild, member.GradeIndex);
+            }
         }
 
         private static List<MobGroup> GenerateDynamicMobsForMap(long mapId)
@@ -1914,7 +1974,7 @@ namespace Jondo.Unity.Server.Managers
             Criterion = group.Criterion,
             WinItems = group.WinItems,
             Allies = group.Allies,
-            Members = group.Members.Select(m => new MobMember { Monster = m.Monster, GradeIndex = m.GradeIndex, Level = m.Level }).ToList(),
+            Members = group.Members.Select(m => new MobMember { Monster = m.Monster, GradeIndex = m.GradeIndex, Level = m.Level, FixedGrade = m.FixedGrade }).ToList(),
         };
 
         /// <summary>
@@ -2239,9 +2299,20 @@ namespace Jondo.Unity.Server.Managers
         /// NPCs and the cells around them. A group beside an NPC hides it and takes the clicks meant for
         /// it. When that leaves nothing, the NPCs' own cells are still kept clear.
         /// </summary>
+        /// <remarks>
+        /// Nor where the client's map forbids a fight: that is how it marks the water one can wade in, the
+        /// stairs and the ledges. The harbour of Sufokia had its groups standing in the sea, under the bridge.
+        /// </remarks>
         public static List<int> GetGroupCells(long mapId)
         {
             var inner = GetInnerWalkableCells(mapId);
+            var dry = inner.Where(c => MayFightOn(mapId, c)).ToList();
+            if (dry.Count == 0 && MapManager.WalkableCells.TryGetValue(mapId, out var floor))
+            {
+                var taken = Interactives.ElementsOf(mapId).Select(e => e.Cell).ToHashSet();
+                dry = floor.Where(c => !OnTheBorder(c) && !taken.Contains(c) && MayFightOn(mapId, c)).ToList();
+            }
+            if (dry.Count > 0) inner = dry;
             var npcs = Npcs.CellsOn(mapId);
             if (npcs.Length == 0) return inner;
             var clear = inner.Where(c => npcs.All(n => MapGeometry.Distance(c, n) > NpcClearance)).ToList();
@@ -2249,6 +2320,10 @@ namespace Jondo.Unity.Server.Managers
             var notOnThem = inner.Where(c => !npcs.Contains(c)).ToList();
             return notOnThem.Count > 0 ? notOnThem : inner;
         }
+
+        /// <summary>Whether the client's map lets a fight stand on a cell; true on a map whose fight floor is unknown.</summary>
+        private static bool MayFightOn(long mapId, int cell) =>
+            !MapManager.FightWalkableCells.TryGetValue(mapId, out var floor) || floor.Contains(cell);
 
         /// <summary>
         /// Spreads over the map the groups of MapMobs that stand where they should not: in a wall, a
@@ -2296,6 +2371,7 @@ namespace Jondo.Unity.Server.Managers
             if (!MapManager.WalkableCells.TryGetValue(mapId, out var walkable) || walkable.Count == 0) return 0;
             var standable = new HashSet<int>(walkable);
             foreach (var element in Interactives.ElementsOf(mapId)) if (element.Cell != 0) standable.Remove(element.Cell);
+            if (standable.Any(c => !OnTheBorder(c) && MayFightOn(mapId, c))) standable.RemoveWhere(c => !MayFightOn(mapId, c));
             var npcs = Npcs.CellsOn(mapId);
             bool Misplaced(MobGroup g) => _fromTable.Contains(g.MobId) && !_spread.Contains(g.MobId)
                 && (!standable.Contains(g.CellId) || FallbackCells.Contains(g.CellId)
@@ -2656,7 +2732,9 @@ namespace Jondo.Unity.Server.Managers
             lock (_candado)
             {
                 _criminalsDueAt = 0;
-                return PlaceCriminals(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                int placed = PlaceCriminals(Jondo.Unity.World.Quests.QuestCriterion.Now.ToUnixTimeMilliseconds());
+                _criminalsDueAt = 0;
+                return placed;
             }
         }
 

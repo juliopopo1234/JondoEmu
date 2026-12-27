@@ -70,17 +70,16 @@ namespace Jondo.Unity.Server.Managers
         /// </summary>
         public static bool VisibleNow(Spawn spawn)
         {
+            if (spawn.MapId == SkaleTraining.Room && SkaleTraining.IsRecruit(spawn.NpcId))
+                return SkaleTraining.Current(Managers.Quests.Log) == spawn.NpcId;
             if (!NpcHarvests.Visible(spawn.MapId, spawn.NpcId, Jondo.Unity.Server.Network.SessionContext.State.CharacterId)) return false;
             if (spawn.NpcId is 1527 or 1528 or 1529 && !KwismasRace.Visible(spawn,
                 Jondo.Unity.Server.Network.SessionContext.State.CharacterId, Managers.Quests.Log?.Run(KwismasRace.Quest))) return false;
             if (!FleasterHideAndSeek.Visible(spawn, Jondo.Unity.Server.Network.SessionContext.State.CharacterId)) return false;
+            if (!NpcWanderers.Visible(spawn.NpcId, spawn.MapId, Jondo.Unity.Server.Network.SessionContext.State.CharacterId)) return false;
             if (NpcSulks.Away(Jondo.Unity.Server.Network.SessionContext.State.CharacterId, spawn.NpcId)) return false;
             if (string.IsNullOrEmpty(spawn.Criterion)) return true;
             if (spawn.Criterion == RoomBeaten) return !MobSpawnManager.HasGroups(spawn.MapId);
-            // Scene replies persist personal marks. A quest log alone does not know
-            // Ue, so evaluating only that log would leave a departed memory visible.
-            if (spawn.Criterion.Contains("Ue", StringComparison.Ordinal))
-                return ItemCriteria.Holds(spawn.Criterion);
             if (spawn.Criterion.Contains("Rd=", StringComparison.Ordinal))
                 return PlayerCriteria.Met(spawn.Criterion, spawn.MapId);
             if (KeepsItsDoor(spawn)) return true;
@@ -386,7 +385,8 @@ namespace Jondo.Unity.Server.Managers
 
                     // A world without that NPC or that map: the row is for another client version.
                     // An empty set means the table could not be read, and then nothing is judged.
-                    if ((templates.Count > 0 && !templates.Contains(entrada.NpcId)) ||
+                    int quien = entrada.NpcIn(templates);
+                    if ((templates.Count > 0 && !templates.Contains(quien)) ||
                         (maps.Count > 0 && !maps.Contains(mapId)))
                     {
                         absent.Add($"{entrada.NpcId}@{mapId}");
@@ -400,7 +400,6 @@ namespace Jondo.Unity.Server.Managers
                     // in through this door. And with an empty shop, because their catalogue went to
                     // the one that absorbed them: on opening them the server says «has a shop
                     // action but sells nothing» and the player gets nothing.
-                    int quien = entrada.NpcId;
                     if (Vendors.IsAbsorbed(quien)) { absorbidos++; continue; }
 
                     if (!_byMap.TryGetValue(mapId, out var aqui))

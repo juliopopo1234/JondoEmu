@@ -14,6 +14,14 @@ public static partial class FightHandler
 
     private static readonly ConditionalWeakTable<Fighter, ControlledCharacter> _controlledCharacters = new();
 
+    private static Fighter? AddHeroCompanion(FightInstance fight, Fighter hero, long id)
+    {
+        if (!fight.Reglas.EnfrenteHayMonstruos || !_controlledCharacters.TryGetValue(hero, out var character))
+            return null;
+        using var context = SessionContext.Push(character.Session);
+        return AddCompanion(fight, hero, id);
+    }
+
     private static void AdmitOpeningParticipants(FightInstance fight, GameSession opener,
         IFightParticipantPolicy policy, IReadOnlyList<ControlledFightParticipant> participants)
     {
@@ -56,6 +64,10 @@ public static partial class FightHandler
             });
             if (fighter != null) admitted.Add(fighter);
         }
+        foreach (var hero in admitted.ToArray())
+            lock (fight)
+                if (AddHeroCompanion(fight, hero, fight.SiguienteIdDeInvocado()) is { } companion)
+                    admitted.Add(companion);
         return admitted;
     }
 
@@ -177,6 +189,32 @@ public static partial class FightHandler
             {
                 Program.LogDebug($"[Fight] Participant {fighter.Id}'s settlement for #{fight.FightId} failed: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// The heroes who leave with their player before the fight ends: their sessions have no fight any
+    /// more and stand where he stands, or they could not enter his next one.
+    /// </summary>
+    private static void ReleaseControlledParticipants(FightInstance fight, IEnumerable<Fighter> leaving)
+    {
+        foreach (var fighter in leaving)
+        {
+            if (!_controlledCharacters.TryGetValue(fighter, out var participant)
+                || participant.Session.State.FightId != fight.FightId
+                || SessionRegistry.FindByCharacter(fighter.Id) != null)
+                continue;
+
+            var session = participant.Session;
+            using var context = SessionContext.Push(session);
+            session.State.IsInFight = false;
+            session.State.FightId = 0;
+            if (SessionRegistry.FindByCharacter(fighter.DrivenBy) is { } controller)
+            {
+                session.State.MapId = fight.RoleplayMapId;
+                session.State.CellId = controller.State.CellId;
+            }
+            DatabaseManager.SaveCurrentCharacter();
         }
     }
 

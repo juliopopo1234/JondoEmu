@@ -1,0 +1,614 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using Jondo.Wakfu.Protocol;
+using Jondo.Wakfu.Protocol.Wire;
+using Jondo.Wakfu.Server.Bots;
+using Jondo.Wakfu.Server.Builds;
+using Jondo.Wakfu.Server.Characters;
+using Jondo.Wakfu.Server.Companions;
+using Jondo.Wakfu.Server.Crafts;
+using Jondo.Wakfu.Server.Data;
+using Jondo.Wakfu.Server.Fights;
+using Jondo.Wakfu.Server.Gobgobs;
+using Jondo.Wakfu.Server.Homes;
+using Jondo.Wakfu.Server.Items;
+using Jondo.Wakfu.Server.Ladders;
+using Jondo.Wakfu.Server.Looks;
+using Jondo.Wakfu.Server.Nations;
+using Jondo.Wakfu.Server.Pets;
+using Jondo.Wakfu.Server.Battles;
+using Jondo.Wakfu.Server.Pacts;
+using Jondo.Wakfu.Server.Prizes;
+using Jondo.Wakfu.Server.Quests;
+using Jondo.Wakfu.Server.Social;
+using Jondo.Wakfu.Server.Trade;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Server;
+
+public delegate Task WakfuHandler(WakfuConnection client, WireReader body);
+
+/// <summary>Listens for Wakfu clients and hands each message to whoever answers it, by its name.</summary>
+public sealed partial class WakfuServer : IAsyncDisposable
+{
+    private readonly ProtocolProfile _profile;
+    private readonly TcpListener _listener;
+    private readonly LoginKey _key = new();
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Dictionary<string, WakfuHandler> _handlers = [];
+    private readonly Population _population = new();
+    private readonly Scenery _scenery = new();
+    private readonly Travels _travels;
+    private readonly DeviceHandler _devices;
+    private readonly CraftHandler _crafts;
+    private readonly PartyHandler _parties;
+    private readonly FriendHandler _friends;
+    private readonly ExchangeHandler _exchanges;
+    private readonly MarketHandler _market;
+    private readonly ChestHandler _chests;
+    private readonly GuildHandler _guilds;
+    private readonly GuildChests _guildChests;
+    private readonly Residents _residents;
+    private readonly WalkHandler _walks;
+    private readonly FightHandler _fights;
+    private readonly WorldEntry _world;
+    private readonly ItemHandler _items;
+    private readonly BuildHandler _builds;
+    private readonly ItemUses _uses;
+    private readonly CompanionHandler _companions;
+    private readonly GobgobHandler _gobgobs;
+    private readonly HeroHandler _heroes;
+    private readonly NationHandler _nations;
+    private readonly MachineHandler _machines;
+    private readonly SteleHandler _steles;
+    private readonly ConcurrentDictionary<WakfuConnection, byte> _open = new();
+    private readonly LooksHandler _looks;
+    private readonly QuestHandler _quests;
+    private readonly ChallengeHandler _challenges;
+    private readonly EcosystemHandler _ecosystems;
+    private readonly RanchHandler _ranches;
+    private readonly FurnitureHandler _furniture;
+    private readonly MannersHandler _manners;
+    private readonly PactHandler _pacts;
+    private readonly BattleHandler _battles;
+    private readonly HavenWorldHandler _havens;
+    private readonly WorldStates _states;
+    private readonly LandHandler _lands;
+    private readonly DeathHandler _deaths;
+    private readonly DeckHandler _decks;
+    private readonly WeatherHandler _weather;
+    private readonly string _content;
+    private readonly WakfuSettings _settings;
+    private readonly SimulatedPlayers _bots;
+
+    /// <summary>Whose words the server is minding, in whatever comes of them.</summary>
+    private readonly AsyncLocal<WakfuConnection?> _minding = new();
+    private readonly Action<string> _log;
+    private Task _accepting = Task.CompletedTask;
+
+    public WakfuServer(
+        WakfuSettings settings, IWakfuAccounts accounts, WakfuStorage storage, Action<string> log,
+        TimeProvider? clock = null)
+    {
+        _profile = ProtocolProfile.For(settings.ClientVersion);
+        _settings = settings;
+        // What the simulated players do is not told, only what breaks: an exception always is.
+        Action<string> tell = log;
+        _log = log = line =>
+        {
+            if (_minding.Value?.IsSimulated != true || line.Contains("Exception", StringComparison.Ordinal))
+                tell(line);
+        };
+        _content = settings.ContentFolder;
+        _listener = new TcpListener(settings.Address, settings.Port);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        settings = settings with { Port = Port };
+        var simulated = new SimulatedAccounts(accounts);
+        accounts = simulated;
+        IWakfuCharacters characters = storage.Characters;
+        _items = new ItemHandler(storage.Items, storage.Builds, log);
+        _items.AddTo(_handlers);
+        _builds = new BuildHandler(_items, _population, log);
+        _items.BagsOf = _builds.BagsOf;
+        _builds.AddTo(_handlers);
+        LooksHandler looks = _looks = new LooksHandler(storage.Looks, _population, log);
+        looks.AddTo(_handlers);
+        _items.Dress = (character, worn) => looks.Dress(character.AccountId, character.Id, worn);
+        _quests = new QuestHandler(storage.Quests, characters, _items, looks, QuestContent.Load(settings.ContentFolder), clock ?? TimeProvider.System, log);
+        _quests.AddTo(_handlers);
+        looks.Emoted = _quests.EmotedAsync;
+        _challenges = new ChallengeHandler(_population, _quests, _items, clock ?? TimeProvider.System, log);
+        _challenges.AddTo(_handlers);
+        _ecosystems = new EcosystemHandler(_population, clock ?? TimeProvider.System);
+        WorldEntry world = _world = new WorldEntry(characters, _items, _quests, _population, _scenery, log);
+        world.AddTo(_handlers);
+        world.OutfitOf = character => looks.OutfitOf(character.AccountId, character.Id);
+        _walks = new WalkHandler(characters, _population, _scenery, log);
+        _walks.AddTo(_handlers);
+        _fights = new FightHandler(characters, _items, _quests, _population, _walks, clock ?? TimeProvider.System, log);
+        _fights.AddTo(_handlers);
+        _items.IsBusy = looks.IsBusy = _fights.IsFighting;
+        _population.IsFightingWithout = _fights.IsFightingWithout;
+        _population.AreFighting = _fights.AreTogether;
+        (_builds.IsTakingPlace, _builds.RearmAsync) = (_fights.IsTakingPlace, _fights.RearmAsync);
+        _travels = new Travels(world, _walks, _scenery, log);
+        _travels.AddTo(_handlers);
+        _travels.UsedAsync = _quests.UsedAsync;
+        (_travels.PayAsync, _travels.TakeAsync) = ((client, kamas) => _items.PayAsync(client, -kamas), _items.TakeAsync);
+        _devices = new DeviceHandler(_quests, _items, _travels, world, log);
+        _devices.AddTo(_handlers);
+        _crafts = new CraftHandler(storage.Crafts, _items, _quests, _travels, _population, looks, clock ?? TimeProvider.System, log);
+        _crafts.AddTo(_handlers);
+        _quests.CraftLevelOf = _crafts.LevelOf;
+        _quests.HasCraftOf = _crafts.Has;
+        var pets = new PetHandler(_items, looks, _population, clock ?? TimeProvider.System, log) { DressedAsync = _builds.TellAgainAsync };
+        pets.AddTo(_handlers);
+        _builds.Dressed = pets.ShowAsync;
+        _fights.Begins = pets.GetOffAsync;
+        _fights.Fell = pets.FellAsync;
+        _scenery.More = (around, where) => _crafts.In(around, where).Concat(_ranches!.In(around, where)).Concat(_furniture!.In(around, where)).Concat(_havens!.In(around, where));
+        _parties = new PartyHandler(_population, log) { HealthOf = _fights.HealthOf, IsFighting = _fights.IsFighting };
+        _parties.AddTo(_handlers);
+        _fights.PartyOf = _parties.With;
+        CompanionHandler companions = _companions = new CompanionHandler(storage.Companions, characters, storage.Items, _items, _parties, log);
+        companions.AddTo(_handlers);
+        _gobgobs = new GobgobHandler(storage.Gobgobs, characters, log);
+        _gobgobs.AddTo(_handlers);
+        world.GobgobOf = _gobgobs.Of;
+        HeroHandler heroes = _heroes = new HeroHandler(characters, _items, _parties, world, log);
+        heroes.AddTo(_handlers);
+        _fights.FollowersOf = client => [.. heroes.FightersOf(client), .. companions.FightersOf(client)];
+        _fights.HeroEarnsAsync = heroes.EarnAsync;
+        _builds.HeroesOf = heroes.With;
+        _builds.HeroChanged = (client, hero) => _parties.ChangeAsync(client, hero.Id, hero.Id, heroes.SheetOf(hero));
+        _fights.FollowerEarnsAsync = companions.EarnAsync;
+        _ranches = new RanchHandler(storage.Ranches, world, _items, _population, clock ?? TimeProvider.System, log);
+        _ranches.AddTo(_handlers);
+        _uses = new ItemUses(_items, looks, _quests, _crafts, companions, _ranches, world, log)
+        {
+            GoHome = client => _deaths is { } deaths && client.Character is { } character ? world.TravelAsync(client, deaths.PlaceOf(character)) : Task.CompletedTask,
+            GivePointsBack = _builds.PointsBack,
+            Blast = (client, cells) => _population.Monsters is { } monsters && client.Character is { } character ? monsters.BlastAsync(character.Place, cells) : Task.CompletedTask,
+        };
+        _uses.AddTo(_handlers);
+        world.Copies.PartyOf = _parties.With;
+        world.Copies.IsForParties = each => _population.Monsters?.Dungeons?.Of(each) is not null;
+        _parties.IsInTheirs = client => client is { InWorld: true, Character: { } character } && world.Copies.IsForParties(character.Place.World);
+        _parties.GoHome = _uses.GoHome;
+        _travels.Leads = _parties.Leads;
+        world.Copies.IsKept = (each, copy) => _population.Monsters?.IsKept(each, copy) == true;
+        _population.Looked = _fights.LookAsync;
+        _friends = new FriendHandler(storage.Contacts, characters, _population);
+        _friends.AddTo(_handlers);
+        _manners = new MannersHandler(characters, _population, clock ?? TimeProvider.System);
+        _manners.AddTo(_handlers);
+        _quests.PartyOf = client => _parties.With(client);
+        _exchanges = new ExchangeHandler(_items, _population, log) { IsBusy = _fights.IsFighting };
+        _exchanges.AddTo(_handlers);
+        _market = new MarketHandler(storage.Deals, _items, _population, _scenery, clock ?? TimeProvider.System, log);
+        _market.AddTo(_handlers);
+        _chests = new ChestHandler(storage.Items, storage.Chests, _items);
+        _chests.AddTo(_handlers);
+        _guilds = new GuildHandler(storage.Guilds, _items, _population, clock ?? TimeProvider.System, log);
+        _guilds.AddTo(_handlers);
+        _items.FromGuild = _guilds.EffectsOn;
+        var ladders = new LadderHandler(storage.Feats, _guilds, clock ?? TimeProvider.System, log);
+        ladders.AddTo(_handlers);
+        _fights.DungeonDone = ladders.DoneAsync;
+        var bags = new HavenBagHandler(storage.HavenBags, world, _items, _population, log);
+        bags.AddTo(_handlers);
+        bags.KnowsLook = (client, look) => looks.Knows(client, Protocol.Messages.CosmeticKind.HavenBag, look);
+        world.HavenBagOf = character => HavenBagHandler.SheetOf(storage.HavenBags.Of(character.Id), character, _guilds.Of(character.Id)?.Id ?? 0);
+        world.Back = character => _ranches.Back(character) ?? bags.Back(character);
+        _furniture = new FurnitureHandler(storage.Furniture, bags, _ranches, looks, _items, _population, log);
+        _furniture.AddTo(_handlers);
+        _ranches.Furniture = _furniture.InRanch;
+        _havens = new HavenWorldHandler(storage.HavenWorlds, _guilds, world, _items, _population, _travels, clock ?? TimeProvider.System, log);
+        _havens.AddTo(_handlers);
+        _travels.More = client => _furniture.Usable(client).Concat(_havens.Usable(client));
+        _devices.Furniture = _furniture.UseAsync;
+        _walks.HasFloor = (client, cell) => _furniture.HasFloor(cell) ?? _ranches.HasFloor(client, cell) ?? bags.HasFloor(client, cell);
+        _devices.BridgeAsync = _ranches.BridgeAsync;
+        _quests.IsInRanch = _ranches.IsIn;
+        _quests.CanBridge = _ranches.CanBridge;
+        new EnchantingHandler(_items, _scenery, log).AddTo(_handlers);
+        new LookMerger(_items, log).AddTo(_handlers);
+        new WaitingItems(log).AddTo(_handlers);
+        _guildChests = new GuildChests(_guilds, storage.Items, storage.Chests, _items, clock ?? TimeProvider.System) { BoonsOf = _havens.BoonsOf };
+        _guildChests.AddTo(_handlers);
+        _devices.Browsed[ElementKind.GuildChest] = (client, opens) =>
+        {
+            if (opens)
+                return _guildChests.OpenAsync(client);
+            _guildChests.Close(client);
+            return Task.CompletedTask;
+        };
+        _quests.EarnForGuildAsync = _guilds.EarnAsync;
+        MachineHandler machines = _machines = new MachineHandler(_items, _quests, _travels, _scenery, _population, clock ?? TimeProvider.System, log);
+        machines.AddTo(_handlers);
+        SteleHandler steles = _steles = new SteleHandler(_items, _travels, _population, log);
+        steles.AddTo(_handlers);
+        _devices.Browsed[ElementKind.Stele] = (client, opens) => opens ? steles.ShowAsync(client) : Task.CompletedTask;
+        new ArtisanHandler(storage.Crafts, _population, log).AddTo(_handlers);
+        _devices.Machines = async (client, element, action) => await _ranches.GoAsync(client, element, action) || await machines.UseAsync(client, element, action) || await _pacts!.UseAsync(client, element, action) || await _battles!.UseAsync(client, element, action) || await _havens.UseAsync(client, element, action);
+        bags.IsAway = _ranches.IsIn;
+        _devices.RiftBegins = _fights.EnterRiftAsync;
+        _crafts.GetUp = machines.StandAsync;
+        NationHandler nations = _nations = new NationHandler(characters, storage.Nations, _items, _population, clock ?? TimeProvider.System, log) { Joined = _guilds.ShowNationAsync };
+        nations.GuildOf = character => _guilds.Of(character) is { } guild ? (guild.Id, guild.Name) : (0, "");
+        world.ScoresOf = storage.Nations.ScoresOf;
+        _challenges.Served = nations.ServeAsync;
+        _guilds.RankOf = world.RankOf = nations.RankOf;
+        nations.AddTo(_handlers);
+        _devices.Browsed[ElementKind.GuildLadder] = (client, _) => _guilds.ListAsync(client);
+        _devices.Browsed[ElementKind.NationBoard] = (client, _) => nations.ReadAsync(client);
+        NpcContent people = NpcContent.Load(settings.ContentFolder);
+        _quests.GivenByPeople = people.Quests;
+        _residents = new Residents(people, _quests, log) { TeachAsync = _crafts.TeachAsync };
+        _travels.IsHeld = _residents.IsPlaying;
+        world.Parting = _residents.PartAsync;
+        _devices.Story = _residents.TouchAsync;
+        _scenery.Reveals = _residents.Reveals;
+        _fights.Found = _residents.FindAsync;
+        (_residents.TakeAsync, _residents.GiveAsync) = (async (client, wanted, kamas) => await _quests.HandOverAsync(client, wanted, kamas), (client, item, quantity) => _items.GiveAsync(client, item, quantity));
+        looks.Emoted = async (client, emote) =>
+        {
+            await _quests.EmotedAsync(client, emote);
+            await _residents.EmotedAsync(client, emote);
+        };
+        _residents.TravelAsync = (client, place) => world.TravelAsync(client, place);
+        _residents.AddTo(_handlers);
+        _pacts = new PactHandler(storage.Pacts, _items, _scenery, _population, clock ?? TimeProvider.System, log)
+        {
+            GuildOf = nations.GuildOf, PartyOf = client => _parties.With(client), IsFighting = _fights.IsFighting,
+        };
+        _pacts.AddTo(_handlers);
+        var prizes = new PrizeHandler(storage.Prizes, _items, log) { EarnAsync = (client, amount) => _quests.EarnAsync(client, amount) };
+        prizes.AddTo(_handlers);
+        _states = new WorldStates(_population) { Clock = clock ?? TimeProvider.System, Holds = (client, when) => _quests.QuestionsOf(client)?.Holds(when) != false };
+        new ShortcutHandler(storage.Shortcuts, characters).AddTo(_handlers);
+        var faster = new SecondaryBonus(characters, storage.Traits);
+        faster.AddTo(_handlers);
+        (world.ShortcutsOf, world.LearnsFaster, _fights.FactorOf, _quests.FactorOf) = (storage.Shortcuts.Of, faster.IsWanted, faster.Of, faster.Of);
+        _decks = new DeckHandler(_fights, _builds, log);
+        _decks.AddTo(_handlers);
+        new ReportHandler(_population, log).AddTo(_handlers);
+        DeathHandler deaths = _deaths = new DeathHandler(characters, storage.Traits, _items, world, _population, _scenery, _walks, _states, log) { Start = settings.Start };
+        deaths.AddTo(_handlers);
+        (world.PhoenixOf, _devices.LinkAsync) = (deaths.PhoenixOf, deaths.LinkAsync);
+        _fights.Lost = client => _battles!.IsIn(client) ? Task.CompletedTask : deaths.BeatenAsync(client); // the battles have their own way back
+        _fights.Rests = async client =>
+        {
+            await _gobgobs.RestAsync(client);
+            await deaths.RestAsync(client);
+        };
+        _fights.IsDead = deaths.IsDead;
+        var consumables = new Consumables(_items, _quests, _states, log) { IsDead = deaths.IsDead };
+        consumables.AddTo(_handlers);
+        _handlers["AutoHealRequest"] = async (client, body) =>
+        {
+            body.Long();
+            if (body.Bool() && await consumables.CureAsync(client, DeathHandler.Weakness))
+                await _fights.CureAsync(client, DeathHandler.Weakness);
+        };
+        WeatherHandler weather = _weather = new WeatherHandler(clock ?? TimeProvider.System) { Rules = settings.Rules };
+        weather.AddTo(_handlers);
+        LandHandler lands = _lands = new LandHandler(storage.Lands, nations, _items, _population, _states, clock ?? TimeProvider.System, log) { IsFighting = client => client.Changes || _fights.IsFighting(client), ProtectorsIn = _residents.ProtectorsIn, ForecastOf = weather.ForecastOf };
+        weather.ChangeOf = lands.ChangeOf;
+        lands.AddTo(_handlers);
+        nations.HoldingOf = lands.HoldingOf;
+        _items.FromLands = lands.BonusOf;
+        (_market.RuledTax, _market.Taxed) = (lands.TaxOn, lands.Collect);
+        (_challenges.Bought, _fights.Hunts) = (lands.ComingUp, lands.HuntAsync);
+        _ecosystems.Looked = async (client, here, living) =>
+        {
+            await lands.LookAsync(client, here, living);
+            await weather.LookAsync(client, here);
+        };
+        BattleHandler battles = _battles = new BattleHandler(storage.Nations, prizes, world, _population, _scenery, _states, clock ?? TimeProvider.System, log)
+        {
+            Home = settings.Start, IsFighting = _fights.IsFighting, MeetAsync = _fights.MeetAsync,
+            Conquered = async (protector, nation) =>
+            {
+                _residents.Give(protector, nation);
+                await nations.ConquerAsync(protector, nation);
+                await lands.TellTaxesAsync(protector);
+            },
+        };
+        nations.GiveTerritoryAsync = battles.Conquered;
+        battles.AddTo(_handlers);
+        _devices.Did = battles.DidAsync;
+        _fights.MayAttack = (one, other) => battles.IsIn(one) ? battles.MayAttack(one, other) : _pacts.MayAttack(one, other);
+        _fights.MayHunt = battles.MayHunt;
+        _fights.Fought = async (id, winners, losers) =>
+        {
+            if (!await battles.FoughtAsync(winners, losers))
+                await _pacts.FoughtAsync(id, winners, losers);
+        };
+        Func<WakfuConnection, IReadOnlyList<Challenger>> followers = _fights.FollowersOf;
+        _fights.FollowersOf = client => battles.IsIn(client) ? [] : followers(client);
+        _fights.Fell = async client =>
+        {
+            await pets.FellAsync(client);
+            await battles.FallAsync(client);
+        };
+        _scenery.Reveals = (client, element) => _residents.Reveals(client, element) || battles.Reveals(client, element);
+        Func<WakfuCharacter, Place> back = world.Back;
+        world.Back = character => HavenWorld.GuildOf(character.Place.World) is not null ? _havens.Back(character) : battles.Back(character) is var place && place != character.Place ? place : back(character);
+        world.Coming = async (client, place) =>
+        {
+            await _ranches.ComingAsync(client, place);
+            await battles.ComingAsync(client, place);
+            await _havens.ComingAsync(client, place);
+        };
+        world.Parting = async client =>
+        {
+            await _residents.PartAsync(client);
+            await battles.PartAsync(client);
+            await _havens.PartAsync(client);
+        };
+        _fights.ShareAsync = _crafts.ShareAsync = _pacts.ShareAsync;
+        world.Before = async client =>
+        {
+            if (client.Character is { } character)
+            {
+                await battles.ComingAsync(client, character.Place);
+                await _havens.ComingAsync(client, character.Place);
+            }
+
+            await _pacts.ComeAsync(client);
+            await nations.ArriveAsync(client);
+        };
+        world.Rules = _quests.Rules = _crafts.Rules = _fights.Rules = settings.Rules;
+        world.Arrivals.Add(world.WelcomeAsync);
+        world.Leaving = client => machines.StandAsync(client);
+        world.Kept = _fights.TakeBackAsync;
+        world.Arrivals.AddRange([_fights.ReturnAsync, companions.ArriveAsync, _pacts.ArriveAsync, ladders.ArriveAsync, _travels.ArriveAsync, _items.ArriveAsync, _crafts.ArriveAsync, _scenery.ArriveAsync, battles.ArriveAsync, _havens.ArriveAsync, _residents.ArriveAsync, _quests.ArrivedAsync, _ecosystems.ArriveAsync, _market.ArriveAsync, _chests.ArriveAsync, pets.ArriveAsync, _guilds.ArriveAsync, _friends.ArriveAsync, _manners.ArriveAsync]);
+        _walks.Walked = async client =>
+        {
+            await _looks.StopEmoteAsync(client);
+            await _machines.StandAsync(client);
+            await _quests.ArrivedAsync(client);
+            await _residents.WalkedAsync(client);
+            await _ecosystems.LookAsync(client);
+            await _battles.WalkedAsync(client);
+            await _battles.SteppedAsync(client);
+        };
+        _quests.HealAsync = _fights.HealAsync;
+        var choice = new CharacterHandler(settings, characters, world, _items, looks, log) { Telling = _ranches.TellAsync };
+        choice.AddTo(_handlers);
+        _handlers["LeaveWorldRequest"] = async (client, _) =>
+        {
+            if (client is not { Account: { } account, Character: not null })
+                return;
+            await LeaveAsync(client);
+            client.StepOut();
+            await choice.SendListAsync(client, account);
+        };
+        AddHeroes(characters, pets, ladders);
+        _bots = new SimulatedPlayers(settings, simulated, _population, _fights, storage, _items, tell)
+        {
+            Minding = client => _minding.Value = client, Parties = _parties, Residents = _residents, Quests = _quests, Travels = _travels,
+        };
+        new ChatHandler(_population, new StaffCommands(world, _walks, _items, log) { Battle = battles.Begin })
+        {
+            SideOf = battles.SideOf, Recruit = _bots.RecruitAsync,
+        }.AddTo(_handlers);
+        new LoginHandler(
+                settings, accounts, characters, choice, _key, new WorldTickets(clock ?? TimeProvider.System), log)
+            .AddTo(_handlers);
+    }
+
+    public int Port { get; }
+
+    /// <summary>The players that the server plays by itself.</summary>
+    internal SimulatedPlayers Bots => _bots;
+
+    /// <summary>For whoever plays against it from the same program.</summary>
+    internal (QuestHandler Quests, Population Population, FightHandler Fights, Residents Residents, NationHandler Nations) Parts => (_quests, _population, _fights, _residents, _nations);
+
+    /// <summary>
+    /// Takes the worlds from a client's folder: their ground, who and what there is in them and where it leads, and the
+    /// spells to fight with. Before that every walk is believed, and there is nothing else.
+    /// </summary>
+    public void UseClient(string folder)
+    {
+        _walks.Maps = new WorldMaps(folder);
+        _travels.UseClient(folder);
+        _scenery.Elements = new WorldElements(folder);
+        _residents.UseClient(folder);
+        _pacts.UseClient();
+        _nations.UseClient(folder);
+        _machines.UseClient(folder);
+        _steles.UseClient(folder);
+        _fights.Rifts = _machines.Rifts.Values.ToLookup(rift => rift.World).ToDictionary(same => same.Key, same => same.First());
+        _fights.WorldLoots = WorldLoot.All(folder);
+        IReadOnlyDictionary<int, Monster> kinds = Monster.All(folder);
+        var dungeons = new Dungeons(folder, _walks.Maps, kinds);
+        var territories = new Territories(folder, _walks.Maps, kinds, dungeons);
+        _population.Monsters = new MonsterGroups(_walks.Maps, kinds, MonsterArea.Load(_content)) { Dungeons = dungeons, Territories = territories };
+        var fields = new ResourceFields(folder, _walks.Maps, _scenery.Elements!, territories, _population) { OfQuests = NpcContent.Load(_content).Growths, Hatched = _population.Monsters.HatchAsync, TemperatureAt = _weather.TemperatureAt };
+        _residents.UseTerritories(territories, _walks.Maps);
+        _world.ProtectorsIn = _lands.SheetsIn;
+        _crafts.UseClient(folder, fields);
+        _crafts.Collected = async (client, resource) =>
+        {
+            await _challenges.CollectedAsync(client, resource);
+            await _battles.CollectedAsync(client, resource);
+            await _lands.CollectAsync(client, resource);
+        };
+        _residents.Touched = async (client, id, action) => await _havens.TouchAsync(client, id) || await _challenges.TouchedAsync(client, id, action);
+        _challenges.Done = client => _residents.DoneAsync(client, "challenge");
+        _residents.MeetAsync = _fights.MeetAsync;
+        _residents.PlayAsync = _fights.PuzzleAsync;
+        _fights.Back = _residents.OutOfFightAsync;
+        _quests.MonstersIn = _population.Monsters.Count;
+        _fights.Won = async (client, beaten, group) =>
+        {
+            await _challenges.BeatenAsync(client, beaten, group);
+            await _battles.WonAsync(client, beaten, group);
+        };
+        _battles.UseClient(folder, territories, _walks.Maps, fields);
+        _challenges.UseClient(folder, _content, territories, fields);
+        _ecosystems.UseClient(territories, fields);
+        _lands.UseClient(folder, territories, _ecosystems.Of, _challenges.Unlisted);
+        _weather.UseClient(folder, territories);
+        _ranches.UseClient(folder, _walks.Maps, fields);
+        _havens.UseClient(folder, _walks.Maps);
+        var spells = new SpellBook(folder);
+        _world.Spells = _states.Spells = spells;
+        _items.UseClient(folder, spells);
+        _furniture.UseClient(folder);
+        _items.Names = _market.Names = _chests.Names = new ItemNames(folder);
+        _builds.Spells = _decks.Spells = spells;
+        _fights.Learning = _heroes.Learning = _quests.Learning = new Learning { Spells = spells };
+        _quests.UseClient(folder);
+        _devices.UseClient(folder);
+        _uses.UseClient(folder);
+        _looks.UseClient(folder);
+        _builds.Abilities = new AbilityBook(folder);
+        _world.Challengers = _companions.Challengers = _heroes.Challengers = _builds.Challengers = _fights.Challengers = Challengers.From(folder, _items.Effects!, _builds.Abilities);
+        _fights.Challengers.TimesStronger = () => _settings.Rules().Hardcore ? WakfuRules.HardcoreFactor : 1;
+        _fights.Challengers.GobgobOf = _gobgobs.Of;
+        _fights.Challengers.LineageLevelOf = (character, lineage) => PlayerQuestions.LineageLevel(_quests.LogOf(character), lineage);
+        _bots.UseClient(folder, _walks.Maps, territories, _scenery.Elements, _builds.Abilities);
+    }
+
+    /// <summary>Whatever the guilds have finished learning works at once, without waiting for the next look.</summary>
+    public async Task LookAtGuildsAsync()
+    {
+        await _guilds.LookAsync();
+        await _havens.LookAsync();
+    }
+
+    public void Start()
+    {
+        _accepting = AcceptAsync();
+        _bots.Start();
+    }
+
+    private async Task AcceptAsync()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            try
+            {
+                TcpClient client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                client.NoDelay = true;
+                _ = ServeAsync(client);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (SocketException e)
+            {
+                _log($"a connection could not be taken: {e.SocketErrorCode}");
+            }
+        }
+    }
+
+    /// <summary>Whether somebody is here with that account, choosing a character or playing.</summary>
+    public bool IsHere(long account) => _open.Keys.Any(client => client.Account?.Id == account);
+
+    private async Task ServeAsync(TcpClient socket)
+    {
+        using (socket)
+        {
+            var client = new WakfuConnection(socket, _profile);
+            (_open[client], _minding.Value) = (0, client);
+            try
+            {
+                while (await client.ReadAsync(_stop.Token) is { } frame)
+                    await AnswerAsync(client, frame);
+            }
+            catch (InvalidDataException)
+            {
+                // The client tries an encrypted link first and falls back to a plain one when it is hung up on.
+            }
+            catch (CryptographicException)
+            {
+                _log("a login was not locked with our key");
+            }
+            catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException)
+            {
+            }
+            catch (Exception e)
+            {
+                _log($"connection dropped: {e}");
+            }
+            finally
+            {
+                client.Lost = true;
+                _open.TryRemove(client, out _);
+                await LeaveAsync(client);
+            }
+        }
+    }
+
+    /// <summary>The character of a player goes out of the world, and whatever it was doing is over.</summary>
+    private async Task LeaveAsync(WakfuConnection client)
+    {
+        await _crafts.LeaveAsync(client);
+        await _machines.StandAsync(client);
+        await _exchanges.LeaveAsync(client);
+        await _parties.LeaveAsync(client);
+        _guildChests.Close(client);
+        _deaths.Leave(client);
+        await _guilds.LeaveAsync(client);
+        await _friends.LeaveAsync(client);
+        _manners.Leave(client);
+        _pacts.Forget(client);
+        await _battles.PartAsync(client);
+        _quests.Forget(client);
+        await (client.Lost ? _fights.DropAsync(client) : _fights.LeaveAsync(client));
+        _fights.Forget(client);
+        await _population.LeaveAsync(client);
+    }
+
+    private async Task AnswerAsync(WakfuConnection client, Frame frame)
+    {
+        string? name = _profile.NameOf(frame.Opcode);
+        if (name is null || !_handlers.TryGetValue(name, out WakfuHandler? handler))
+        {
+            _log($"nobody answers {name ?? "message"} {frame.Opcode} ({frame.Body.Length} bytes)");
+            return;
+        }
+
+        try
+        {
+            await handler(client, new WireReader(frame.Body));
+        }
+        catch (Exception e) when (e is not (IOException or OperationCanceledException or ObjectDisposedException or CryptographicException)
+            && (client.InWorld || e is not InvalidDataException))
+        {
+            _log($"{name} failed: {e}");                 // a fault of ours; the player goes on playing
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _bots.DisposeAsync();                      // they say goodbye while there is somebody to hear it
+        await _stop.CancelAsync();
+        _listener.Stop();
+        await _accepting;
+        await _challenges.DisposeAsync();
+        await _battles.DisposeAsync();
+        await _havens.DisposeAsync();
+        await _ecosystems.DisposeAsync();
+        await _ranches.DisposeAsync();
+        await _nations.DisposeAsync();
+        if (_population.Monsters is { } monsters)
+            await monsters.DisposeAsync();
+        await _parties.DisposeAsync();
+        await _guilds.DisposeAsync();
+        if (_crafts.Fields is { } fields)
+            await fields.DisposeAsync();
+        _key.Dispose();
+        _stop.Dispose();
+    }
+}

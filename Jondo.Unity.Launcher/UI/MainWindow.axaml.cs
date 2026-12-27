@@ -768,7 +768,7 @@ namespace Jondo.Unity.Launcher.UI
             string serverName = server.Name;
             CurrentServerName.Text = serverName;
             // The server's name only tells something to whoever has several or plays on another machine.
-            FitTheBar(juego, _savedServers?.Servers.Count > 1 || !server.IsLocal);
+            FitTheBar(juego, _savedServers?.Servers.Count > 1 || _editionsUp.Length > 0 || !server.IsLocal);
             TextoEstado.Foreground = new SolidColorBrush(_servidorEnLinea ? LauncherSkin.CardText : Color.FromRgb(0xF2, 0xA4, 0x96));
             PildoraEstado.BorderBrush = new SolidColorBrush(_servidorEnLinea ? LauncherSkin.OnlineGreen : LauncherSkin.Danger, 0.35);
             ToolTip.SetTip(PildoraEstado, serverName + (juego.Length > 0 ? " · " + juego : "")
@@ -923,7 +923,9 @@ namespace Jondo.Unity.Launcher.UI
                     RefrescarResumen();
                     if (FirmaDeActivas() != _firmaDeActivas) RefrescarFilasDeCuentas();
                 }
+                await RefreshEditionsAsync(servidor.Editions, Network.ControlClient.IsEditionAsync, source.Token);
             }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
             finally { if (ReferenceEquals(source, _statusStop)) _statusPolling = false; }
         }
 
@@ -1077,7 +1079,7 @@ namespace Jondo.Unity.Launcher.UI
             {
                 Title = Textos.WhereIsTheClient(_idioma),
                 AllowMultiple = false,
-                FileTypeFilter = juego.IsFlash ? TiposDeClienteFlash() : TiposDeCliente(),
+                FileTypeFilter = juego.IsFlash ? TiposDeClienteFlash() : juego.IsWakfu ? TiposDeClienteWakfu() : TiposDeCliente(),
             };
 
             string actual = LauncherService.ResolveClient();
@@ -1114,6 +1116,13 @@ namespace Jondo.Unity.Launcher.UI
                 string swf = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(ruta))!, GameVersion.FlashContent);
                 if (!File.Exists(swf)) { Avisar(VersionTexts.FlashClientHow(_idioma)); return; }
                 ruta = swf;
+            }
+            else if (juego.IsWakfu)
+            {
+                // Any file of its folder will do here too.
+                if (ClientInstallation.InDirectory(Path.GetDirectoryName(Path.GetFullPath(ruta))!, juego) is not { } wakfu)
+                { Avisar(VersionTexts.NoClient(_idioma, juego.Client)); return; }
+                ruta = wakfu.Executable;
             }
             else if (!Setup.ClientCdn.RunsHere(Setup.ClientCdn.PlatformOf(ruta))) { Avisar(SetupTexts.ClientCannotRunHere(_idioma)); return; }
 

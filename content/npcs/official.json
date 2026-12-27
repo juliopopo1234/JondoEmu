@@ -8672,7 +8672,7 @@
      "npc": 1628,
      "cell": 313,
      "orientation": 1,
-     "criterion": "Qa=953|Qf=953|Qa=1770|Qa=2120",
+     "criterion": "Qa=953|Qf=953|Qa=1770|Qa=2120|Qa=2488",
      "name": "Xanamla",
      "kept": "authored in Jondo, not shown to the capturing character; its conversation only serves these quests: shown while one is under way"
     }
@@ -17546,6 +17546,7 @@
    "spawns": [
     {
      "npc": 1045,
+     "replacedBy": 8086,
      "cell": 353,
      "orientation": 1,
      "name": "Eni Hube"
@@ -21129,7 +21130,7 @@
      "cell": 411,
      "orientation": 7,
      "name": "Rathrosk",
-     "criterion": "((Qo>13942|(OA=1378&OA=644&OA=1678&OA=1677))&(Qa!1991|Qo<14068))|(Qa=2409&Qo<18081&Ue=-2050011&Pm=192414726)"
+     "criterion": "((Qo>13942|(OA=1378&OA=644&OA=1678&OA=1677))&(Qa!1991|Qo<14068))|(Qa=2409&Qo<18081&Ue=-2050011&Pm=192414726)|(Qa=2115&Qo>16001&Qo<16002&Qa!2051)"
     },
     {
      "npc": 4325,

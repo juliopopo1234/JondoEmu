@@ -7,6 +7,8 @@ namespace Jondo.Unity.Server
     /// <summary>Mutable game data owned by exactly one network session.</summary>
     public sealed class SessionState
     {
+        internal DateTime? KeyringRefreshAt { get; set; }
+
         // Player Identity
         public long CharacterId
         {
@@ -21,6 +23,7 @@ namespace Jondo.Unity.Server
         public int CharacterLevel { get; set; } = 1;
         public int Breed { get; set; }
         public int Sex { get; set; }
+        internal long BallotinPartner { get; set; }
         public string Language { get; set; } = "es";
 
         /// <summary>The chat status the player picked (kus), as the client numbers it: 1 available on entering.</summary>

@@ -1,0 +1,160 @@
+using System.Globalization;
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Server.Characters;
+using Jondo.Wakfu.Server.Data;
+using Jondo.Wakfu.Server.Items;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Server.Quests;
+
+/// <summary>The things of the world one looks into, opens or sets going: what they give and the goals of quests they are for.</summary>
+public sealed class DeviceHandler(QuestHandler quests, ItemHandler items, Travels travels, WorldEntry worlds, Action<string> log)
+{
+    private IReadOnlyDictionary<int, Activable> _activables = new Dictionary<int, Activable>();
+    private IReadOnlyDictionary<int, LootList> _loot = new Dictionary<int, LootList>();
+
+    /// <summary>What is looked into with a window of its own: who is told that a player opens it, or closes it.</summary>
+    public Dictionary<ElementKind, Func<WakfuConnection, bool, Task>> Browsed { get; } = [];
+
+    /// <summary>Begins the fight of the rift somebody is in; false when it is in none.</summary>
+    /// <summary>What builds a bridge of a ranch.</summary>
+    public Func<WakfuConnection, int, Task> BridgeAsync { get; set; } = (_, _) => Task.CompletedTask;
+
+    public Func<WakfuConnection, Task<bool>> RiftBegins { get; set; } = _ => Task.FromResult(false);
+
+    /// <summary>What its owner does with the furniture it has put; false for all the others.</summary>
+    public Func<WakfuConnection, long, int, Task<bool>> Furniture { get; set; } = (_, _, _) => Task.FromResult(false);
+
+    /// <summary>Those that work by themselves; false for all the others.</summary>
+    public Func<WakfuConnection, WorldElement, int, Task<bool>> Machines { get; set; } = (_, _, _) => Task.FromResult(false);
+
+    public void UseClient(string folder) => (_activables, _loot) = (Activable.All(folder), LootList.All(folder));
+
+    public void AddTo(Dictionary<string, WakfuHandler> handlers)
+    {
+        handlers["QuestTakeRequest"] = (client, body) =>
+        {
+            QuestTakeRequest asked = QuestTakeRequest.Read(body);
+            return quests.IsShared(client, asked) ? quests.AnswerAsync(client, asked) : asked.Takes ? TakeAsync(client, asked.Quest) : Task.CompletedTask;
+        };
+        handlers["ElementActionRequest"] = (client, body) => ActAsync(client, ElementActionRequest.Read(body));
+    }
+
+    /// <summary>A soul is linked to a phoenix.</summary>
+    public Func<WakfuConnection, WorldElement, Task> LinkAsync { get; set; } = (_, _) => Task.CompletedTask;
+
+    /// <summary>Told of what somebody has done with something, by the number of the action.</summary>
+    public Func<WakfuConnection, WorldElement, int, Task> Did { get; set; } = (_, _, _) => Task.CompletedTask;
+
+    /// <summary>Does what a quest has for something of the world; false when none has anything.</summary>
+    public Func<WakfuConnection, long, Task<bool>> Story { get; set; } = (_, _) => Task.FromResult(false);
+
+    private async Task ActAsync(WakfuConnection client, ElementActionRequest asked)
+    {
+        const int uses = 0, opens = 12, closes = 13, reads = 28;
+        if (await Furniture(client, asked.ElementId, asked.Action) || travels.AtHand(client, asked.ElementId) is not null && await Story(client, asked.ElementId))
+            return;
+        if (asked.Action == uses && travels.AtHand(client, asked.ElementId) is { Kind: ElementKind.Phoenix } phoenix)
+            await LinkAsync(client, phoenix);
+        else if (asked.Action is uses or opens or closes or reads && travels.AtHand(client, asked.ElementId) is { } looked && Browsed.TryGetValue(looked.Kind, out var browsed))
+            await browsed(client, asked.Action != closes);
+        else if (asked.Action == reads && travels.AtHand(client, asked.ElementId) is { Kind: ElementKind.PictureBoard } board)
+            await quests.UsedAsync(client, board.Id);    // its client shows what is on it by itself
+        else if (travels.AtHand(client, asked.ElementId) is { } machine && await Machines(client, machine, asked.Action))
+            await quests.UsedAsync(client, machine.Id);
+        else if (travels.AtHand(client, asked.ElementId) is { Kind: ElementKind.Activable } element && ActionsOf(element) is { } actions)
+        {
+            if (await UseAsync(client, actions.FirstOrDefault(action => action.Id == asked.Action) ?? actions.FirstOrDefault(action => GroupsFor(client, action).Any())) is { } done)
+                await Did(client, element, done.Id);
+            await quests.UsedAsync(client, element.Id);
+        }
+    }
+
+    /// <summary>Takes one of the contracts of a board that is at hand.</summary>
+    private async Task TakeAsync(WakfuConnection client, int quest)
+    {
+        if (quests.Book?.Quests.GetValueOrDefault(quest) is not { } wanted || client.Character is not { } character || quests.QuestionsOf(client) is not { } questions)
+            return;
+        bool offered = travels.Near(client).Where(element => element.Kind == ElementKind.Activable).SelectMany(element => ActionsOf(element) ?? []).SelectMany(action => action.Groups)
+            .SelectMany(group => group.Steps).Any(step => step is { Effect: ActivableEffect.Contracts, Parameters: [var category, ..] }
+                && int.TryParse(category, out int number) && number == wanted.Category && questions.Holds(step.When));
+        if (!offered || wanted.Level > Experience.LevelAt(character.Experience))
+            log($"character {character.Id} asks for quest {quest}, which no board at hand has for it");
+        else
+            await quests.StartAsync(client, quest);
+    }
+
+    private IReadOnlyList<ActivableAction>? ActionsOf(WorldElement element) =>
+        int.TryParse(element.Parameter, out int id) ? _activables.GetValueOrDefault(id)?.Actions : null;
+
+    private IEnumerable<ActivableGroup> GroupsFor(WakfuConnection client, ActivableAction action) =>
+        quests.QuestionsOf(client) is { } questions ? action.Groups.Where(group => questions.Holds(group.When) && (group.Steps.Count == 0 || group.Steps.Any(step => questions.Holds(step.When)))) : [];
+
+    /// <returns>What has been done; null when it could not be.</returns>
+    private async Task<ActivableAction?> UseAsync(WakfuConnection client, ActivableAction? action)
+    {
+        if (action is null || client is not { Character: { } character, Belongings: { } belongings, Account: { } account } || quests.QuestionsOf(client) is not { } questions
+            || GroupsFor(client, action).ToList() is not { Count: > 0 } groups)
+            return null;
+        int quantity = Math.Max(1, action.Quantity);
+        if ((action.Item != 0 && belongings.Count(action.Item) < quantity) || items.Kamas(account.Id) < action.Kamas)
+        {
+            log($"character {character.Id} lacks what action {action.Id} asks for");
+            return null;
+        }
+
+        if (action is { Item: not 0, TakesItem: true })
+            await items.TakeAsync(client, action.Item, quantity);
+        if (action.Kamas > 0)
+            await items.PayAsync(client, -action.Kamas);
+
+        double drawn = Random.Shared.NextDouble() * groups.Sum(group => group.Weight);
+        ActivableGroup chosen = groups.FirstOrDefault(group => (drawn -= group.Weight) <= 0) ?? groups[^1];
+        log($"character {character.Id} does action {action.Id}");
+        foreach (ActivableStep step in chosen.Steps.Where(step => questions.Holds(step.When)).ToList())
+            await StepAsync(client, step);
+        return action;
+    }
+
+    private async Task StepAsync(WakfuConnection client, ActivableStep step)
+    {
+        int Number(int at) => at < step.Parameters.Count && double.TryParse(step.Parameters[at], CultureInfo.InvariantCulture, out double number) ? (int)number : 0;
+        switch (step.Effect)
+        {
+            case ActivableEffect.Script when step.Parameters.Count == 0 && await RiftBegins(client):
+                break;
+            case ActivableEffect.Script:
+                await quests.DoneAsync(client, step.Goals);
+                break;
+            case ActivableEffect.Teleport when Place.Read(step.Parameters) is { } place:
+                await worlds.TravelAsync(client, place);
+                break;
+            case ActivableEffect.LootList when _loot.GetValueOrDefault(Number(0)) is { } list:
+                foreach (var (item, quantity) in list.Draw(Random.Shared))
+                    await items.GiveAsync(client, item, quantity);
+                await quests.DoneAsync(client, step.Goals);
+                break;
+            case ActivableEffect.Kamas:
+                await items.PayAsync(client, Number(0));
+                break;
+            case ActivableEffect.Emote:
+                await quests.LearnEmoteAsync(client, Number(0));
+                break;
+            case ActivableEffect.Contracts:
+                break;
+            case ActivableEffect.Quest:
+                await quests.StartAsync(client, Number(0));
+                break;
+            case ActivableEffect.Bridge:
+                await BridgeAsync(client, Number(0));
+                break;
+            case ActivableEffect.Item:
+                await items.GiveAsync(client, Number(0), Math.Max(1, Number(1)));
+                await quests.DoneAsync(client, step.Goals);
+                break;
+            default:
+                log($"what does {step.Effect} is not done yet");
+                break;
+        }
+    }
+}

@@ -1,0 +1,195 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Server.Characters;
+using Jondo.Wakfu.Server.Data;
+using Jondo.Wakfu.Server.Fights;
+using Jondo.Wakfu.Server.Items;
+using Jondo.Wakfu.Server.World;
+
+namespace Jondo.Wakfu.Server.Builds;
+
+/// <summary>Keeps the builds as the players leave them, once it is sure that they can be so.</summary>
+public sealed class BuildHandler(ItemHandler items, Population population, Action<string> log)
+{
+    /// <summary>From which level there can be more than one build.</summary>
+    private const int MoreFrom = 50;
+    private const int LongestName = 64;
+
+    public SpellBook? Spells { get; set; }
+
+    /// <summary>Whether a player is taking its place in a fight, the last moment to change how it is played; and has the fight hear of it.</summary>
+    public Func<WakfuConnection, bool> IsTakingPlace { get; set; } = _ => false;
+    public Func<WakfuConnection, long, Task> RearmAsync { get; set; } = (_, _) => Task.CompletedTask;
+
+    private bool IsTooLate(WakfuConnection client) => items.IsBusy(client) && !IsTakingPlace(client);
+    public AbilityBook? Abilities { get; set; }
+    public Challengers? Challengers { get; set; }
+
+    public void AddTo(Dictionary<string, WakfuHandler> handlers)
+    {
+        handlers["BuildSaveRequest"] = (client, body) => SaveAsync(client, BuildSaveRequest.Read(body));
+        handlers["BuildUseRequest"] = (client, body) => UseAsync(client, BuildRequest.Read(body));
+        handlers["BuildDeleteRequest"] = (client, body) => DeleteAsync(client, BuildRequest.Read(body));
+        handlers["TakeOffAllRequest"] = (client, body) => TakeOffAllAsync(client, TakeOffAllRequest.Read(body));
+    }
+
+    /// <summary>Whose builds a player changes: those of the character it plays, or of a hero that goes along with it.</summary>
+    internal sealed record Owner(WakfuCharacter Character, CharacterBuilds Builds, Belongings? Belongings, bool IsHero);
+
+    /// <summary>The heroes with a player.</summary>
+    public Func<WakfuConnection, IEnumerable<WakfuCharacter>> HeroesOf { get; set; } = _ => [];
+
+    /// <summary>What a character has, if it is the one a player plays or one of its heroes.</summary>
+    public Belongings? BagsOf(WakfuConnection client, long character) => Of(client, character)?.Belongings;
+
+    internal Owner? Of(WakfuConnection client, long character)
+    {
+        if (client is { Character: { } own, Builds: { } builds } && own.Id == character)
+            return new Owner(own, builds, client.Belongings, false);
+        return HeroesOf(client).FirstOrDefault(hero => hero.Id == character) is { } hero && items.Of(hero) is { } belongings
+            ? new Owner(hero, items.BuildsOf(hero, belongings), belongings, true) : null;
+    }
+
+    private async Task SaveAsync(WakfuConnection client, BuildSaveRequest asked)
+    {
+        if (Of(client, asked.CharacterId) is not { Character: var character, Builds: var builds } owner || Spells is not { } spells || Abilities is not { } abilities)
+            return;
+        int level = Experience.LevelAt(character.Experience);
+        Build? known = builds.Find(asked.Sheet.Index);
+        BuildSaved result = IsTooLate(client) ? BuildSaved.InFight
+            : asked.Sheet.Index is < 0 or >= CharacterBuilds.Most || (known is null && level < MoreFrom) ? BuildSaved.TooSoon : BuildSaved.Ok;
+        Task RefuseAsync(BuildSaved why) => client.SendAsync(NowOf(character, level, known ?? builds.Current, why)); // with how it still is, or the client goes on showing the other
+        Build build = (known ?? new Build(asked.Sheet.Index, asked.Sheet.Name)) with { Level = asked.Sheet.Level };
+        if (result == BuildSaved.Ok && asked.Sheet.Level != BuildSheet.OwnLevel && (asked.Sheet.Level < 1 || asked.Sheet.Level > level))
+            result = BuildSaved.WrongLevel;
+        int effectiveLevel = build.LevelAt(level);
+        if (result == BuildSaved.Ok && asked.Deck is { } deck && !SpellDeck.Allows(spells, character.Breed, effectiveLevel, deck))
+            result = BuildSaved.WrongSpells;
+        if (result == BuildSaved.Ok && !abilities.Allows(asked.Points ?? build.Points, effectiveLevel))
+            result = BuildSaved.WrongPoints;
+        // A level-only edit must not silently take off equipment the player did not submit.
+        if (result == BuildSaved.Ok && asked.Worn is null && build.Worn.Count > 0
+            && items.Wearable(owner.Belongings, build.Worn, effectiveLevel).Count != build.Worn.Count)
+            result = BuildSaved.WrongItems;
+        if (result != BuildSaved.Ok)
+        {
+            log($"character {character.Id} cannot save build {asked.Sheet.Index}: {result}");
+            await RefuseAsync(result);
+            return;
+        }
+
+        build = build with
+        {
+            Name = asked.Sheet.Name is { Length: > 0 and <= LongestName } name ? name : build.Name, Icon = asked.Sheet.Icon,
+            Worn = asked.Worn is { } worn ? items.Wearable(owner.Belongings, worn, effectiveLevel) : build.Worn,
+            Active = asked.Deck?.Active ?? build.Active, Passive = asked.Deck?.Passive ?? build.Passive, Mechanic = asked.Deck?.Mechanic ?? build.Mechanic,
+            Points = asked.Points?.Where(each => each.Value > 0).ToDictionary() ?? build.Points,
+        };
+        if (asked.Worn is { } wanted && build.Worn.Count < wanted.Count)
+            result = BuildSaved.SomeItemsLeftOut;
+        if (!RoomFor(owner.Belongings, builds, build))
+        {
+            log($"character {character.Id} has no room for what build {build.Index} takes off");
+            await RefuseAsync(BuildSaved.WrongItems);
+            return;
+        }
+
+        IReadOnlyList<ItemChange> news = builds.Save(build);
+        await TellAsync(client, owner, news, async () => await client.SendAsync(NowOf(character, level, build, result)));
+        await RearmAsync(client, character.Id);
+        log($"character {character.Id} saves build {build.Index}: {build.Worn.Count} items, {build.Points.Values.Sum()} points");
+    }
+
+    /// <summary>What takes the points of all the builds of a character back; null when there are none, or it is too late.</summary>
+    public Func<Task>? PointsBack(WakfuConnection client)
+    {
+        if (client is not { Character: { } character, Builds: { } builds } || items.IsBusy(client) || Spells is null || builds.All.All(build => build.Points.Count == 0))
+            return null;
+        return async () =>
+        {
+            int level = Experience.LevelAt(character.Experience);
+            foreach (Build build in builds.All.Where(build => build.Points.Count > 0).ToList())
+            {
+                Build clear = build with { Points = new Dictionary<int, int>() };
+                await TellAsync(client, new Owner(character, builds, client.Belongings, false), builds.Save(clear), () => client.SendAsync(NowOf(character, level, clear, BuildSaved.Ok)));
+            }
+            // Its client only works its health out again when it is told which build it plays.
+            await TellAsync(client, new Owner(character, builds, client.Belongings, false), [], () => client.SendAsync(new BuildInUse(character.Id, builds.InUse)));
+            log($"character {character.Id} has all its points back");
+        };
+    }
+
+    /// <summary>Whether the bags can take what no build would have any more.</summary>
+    private static bool RoomFor(Belongings? carried, CharacterBuilds builds, Build build)
+    {
+        if (carried is not { } belongings)
+            return true;
+        HashSet<long> wanted = [.. builds.All.Where(each => each.Index != build.Index).Append(build).SelectMany(each => each.Worn.Values)];
+        int back = belongings.Equipment.Count(item => !wanted.Contains(item.Uid)), gone = wanted.Count(uid => belongings.Find(uid) is { Bag: > 0 });
+        return back <= belongings.FreePlaces + gone;
+    }
+
+    private BuildNow NowOf(WakfuCharacter character, int level, Build build, BuildSaved result) => new(character.Id, build.Index, result)
+    {
+        Sheet = build.Sheet, Worn = build.Equipment, Deck = SpellDeck.Of(Spells!, character.Breed, level, build), Points = build.Aptitudes,
+    };
+
+    /// <summary>Tells a player what has moved with a change of its builds, and those around what it wears now.</summary>
+    private async Task TellAsync(WakfuConnection client, Owner owner, IReadOnlyList<ItemChange> news, Func<Task> change)
+    {
+        (WakfuCharacter character, CharacterBuilds builds, Belongings? belongings, bool isHero) = owner;
+        // The equipment goes first: the client looks there for whatever a build wears.
+        await client.SendAsync(ItemHandler.EquipmentOf(character.Id, belongings));
+        if (news.Count > 0)
+            await client.SendAsync(isHero ? new HeroInventoryChanges(character.Id, news) : new InventoryChanges(news, Announced: false));
+        await change();
+        if (Challengers?.HealthOf(character, builds) is { } health)
+            await client.SendAsync(new HealthNow(character.Id, health, health));
+        var seen = new WornSeen(character.Id, builds.Seen);
+        await client.SendAsync(seen);
+        if (isHero)
+        {
+            await HeroChanged(client, character);
+            return;
+        }
+        await population.TellAroundAsync(client, seen);
+        await Dressed(client);
+    }
+
+    /// <summary>A following hero has a cached party sheet, unlike the player.</summary>
+    public Func<WakfuConnection, WakfuCharacter, Task> HeroChanged { get; set; } = (_, _) => Task.CompletedTask;
+
+    /// <summary>What it wears now may be another pet or another mount.</summary>
+    public Func<WakfuConnection, Task> Dressed { get; set; } = _ => Task.CompletedTask;
+
+    /// <summary>Something of what it wears is better or worse than it was: its client adds all of it up again.</summary>
+    public Task TellAgainAsync(WakfuConnection client) => client is not { Character: { } character, Builds: { } builds } || Spells is null || items.IsBusy(client) ? Task.CompletedTask
+        : TellAsync(client, new Owner(character, builds, client.Belongings, false), [], () => client.SendAsync(NowOf(character, Experience.LevelAt(character.Experience), builds.Current, BuildSaved.Ok)));
+
+    private async Task UseAsync(WakfuConnection client, BuildRequest asked)
+    {
+        if (Of(client, asked.CharacterId) is not { } owner || IsTooLate(client) || !owner.Builds.Use(asked.Index))
+            return;
+        await TellAsync(client, owner, [], () => client.SendAsync(new BuildInUse(owner.Character.Id, asked.Index)));
+        await RearmAsync(client, owner.Character.Id);
+    }
+
+    private async Task DeleteAsync(WakfuConnection client, BuildRequest asked)
+    {
+        if (Of(client, asked.CharacterId) is not { } owner)
+            return;
+        (long id, int index) = (owner.Character.Id, asked.Index);
+        IReadOnlyList<ItemChange>? news = items.IsBusy(client) ? null : owner.Builds.Delete(index);
+        if (news is null)
+            await client.SendAsync(new BuildGone(id, index, Failed: true));
+        else
+            await TellAsync(client, owner, news, () => client.SendAsync(new BuildGone(id, index, Failed: false)));
+    }
+
+    private async Task TakeOffAllAsync(WakfuConnection client, TakeOffAllRequest asked)
+    {
+        if (Of(client, asked.CharacterId) is not { } owner || items.IsBusy(client) || owner.Belongings?.FreePlaces < 1)
+            return;
+        await TellAsync(client, owner, owner.Builds.TakeOff(asked.Uid),
+            () => client.SendAsync(new WornInNone(owner.Character.Id, asked.Uid, [.. owner.Builds.All.Select(build => build.Equipment)])));
+    }
+}

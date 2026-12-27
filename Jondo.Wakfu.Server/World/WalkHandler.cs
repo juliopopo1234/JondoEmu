@@ -1,0 +1,53 @@
+using Jondo.Wakfu.Protocol.Messages;
+using Jondo.Wakfu.Protocol.Wire;
+using Jondo.Wakfu.Server.Characters;
+
+namespace Jondo.Wakfu.Server.World;
+
+/// <summary>Walking: the client goes on its own, and the server follows it while the ground allows it.</summary>
+public sealed class WalkHandler(
+    IWakfuCharacters characters, Population population, Scenery scenery, Action<string> log)
+{
+    /// <summary>The ground; without it (no client folder at hand) every walk is believed.</summary>
+    public WorldMaps? Maps { get; set; }
+
+    /// <summary>Whoever has something to do when somebody has walked.</summary>
+    /// <summary>Whether a cell has floor where the client's own maps do not say; null where they do.</summary>
+    public Func<WakfuConnection, Place, bool?> HasFloor { get; set; } = (_, _) => null;
+
+    public Func<WakfuConnection, Task> Walked { get; set; } = _ => Task.CompletedTask;
+
+    public void AddTo(Dictionary<string, WakfuHandler> handlers) => handlers["WalkRequest"] = WalkAsync;
+
+    private async Task WalkAsync(WakfuConnection client, WireReader body)
+    {
+        WalkRequest request = WalkRequest.Read(body);
+        WalkPath path = request.Path;
+        if (client.Character is not { } character || path.Steps.Count == 0)
+            return;
+
+        List<Place> cells =
+            [.. path.Cells().Select(cell => character.Place with { X = cell.X, Y = cell.Y, Altitude = cell.Altitude })];
+        if (!IsOnItsWay(client, character, cells[0]) || !cells.Skip(1).All(cell => HasFloor(client, cell) ?? CanStand(cell)))
+        {
+            log($"character {character.Id} cannot walk from {cells[0]} to {cells[^1]}: back to {character.Place}");
+            client.Walk = [];
+            await client.SendAsync(
+                new ActorTeleport(character.Id, character.Place.X, character.Place.Y, character.Place.Altitude));
+            return;
+        }
+
+        client.Walk = cells;
+        client.Character = character = character with { Place = cells[^1], Direction = path.Steps[^1].Direction };
+        characters.Save(character);
+        await population.MoveAsync(client, new ActorWalk(character.Id, path));
+        await scenery.WalkAsync(client, cells, request.PerCell);
+        await Walked(client);
+    }
+
+    /// <summary>A walk starts where the last one ended, or anywhere along it when the player changes its mind midway.</summary>
+    private static bool IsOnItsWay(WakfuConnection client, WakfuCharacter character, Place start) =>
+        start == character.Place || client.Walk.Contains(start);
+
+    private bool CanStand(Place place) => Maps is not { } maps || maps.CanStand(place);
+}
