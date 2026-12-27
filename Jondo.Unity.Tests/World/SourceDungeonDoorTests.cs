@@ -194,7 +194,18 @@ namespace Jondo.Unity.Tests.World
                     await NextAsync<NpcDialogCreationEvent>(pipe);
                     var offered = Replies(await NextAsync<NpcDialogQuestionEvent>(pipe));
                     var party = choices.Single(c => DungeonDoor.For(keeper).PartyCalls.Contains(c.Reply)).Reply;
-                    Assert.Equal(new[] { resume.Reply, party }, offered);
+                    if (id == 211)
+                    {
+                        // A checkpoint from the old unrestricted door cannot bypass the cauldron.
+                        Assert.Equal(new[] { party }, offered);
+                        pipe.Session.State.Quests.Restore(2568, 0, "", true);
+                        await NpcHandler.InteractAsync(pipe.Session, new(Npcs.Talk, door, checked((int)npc.ContextualId)));
+                        await NextAsync<NpcDialogCreationEvent>(pipe);
+                        offered = Replies(await NextAsync<NpcDialogQuestionEvent>(pipe));
+                        Assert.Contains(resume.Reply, offered);
+                        Assert.Contains(party, offered);
+                    }
+                    else Assert.Equal(new[] { resume.Reply, party }, offered);
                     Assert.DoesNotContain(twinResume.Reply, offered);
 
                     await NpcHandler.ReplyAsync(pipe.Session, new(checked((int)resume.Reply)));

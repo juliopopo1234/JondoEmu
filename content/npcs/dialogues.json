@@ -208307,8 +208307,8 @@
         {
           "message": 71425,
           "choices": [
-            { "reply": 94297, "next": 71428, "criterion": "Qa=2568&Qo<19692" },
-            { "reply": 94300, "next": 71426, "door": "resume", "dungeon": 211 },
+            { "reply": 94297, "next": 71428, "criterion": "Qa=2568&Qo>19691&Qo<19692" },
+            { "reply": 94300, "criterion": "Qf=2568|(Qa=2568&Qo>19691)", "next": 71426, "door": "resume", "dungeon": 211 },
             { "reply": 94301, "criterion": "Qf=2568|(Qa=2568&Qo>19692)", "door": "key", "dungeon": 211 },
             { "reply": 94303, "next": 71427, "door": "resume", "dungeon": 212 },
             { "reply": 94304, "criterion": "OA=9104", "door": "key", "dungeon": 212 },
@@ -208319,14 +208319,14 @@
         {
           "message": 71428,
           "choices": [
-            { "reply": 94311, "criterion": "Qa=2568&Qo<19692", "door": "key", "dungeon": 211 },
+            { "reply": 94311, "criterion": "Qa=2568&Qo>19691&Qo<19692", "door": "key", "dungeon": 211 },
             { "reply": 94312 }
           ]
         },
         {
           "message": 71426,
           "choices": [
-            { "reply": 94299, "door": "resume", "dungeon": 211 }
+            { "reply": 94299, "criterion": "Qf=2568|(Qa=2568&Qo>19691)", "door": "resume", "dungeon": 211 }
           ]
         },
         {
@@ -209069,13 +209069,13 @@
       "map": 243139843,
       "opening": 71502,
       "lines": [
-        {"message": 71502, "choices": [{"reply": 94448, "next": 71512, "criterion": "Qa=2568&Qo<19689"}, {"reply": 94454, "next": 71511, "criterion": "Qa=2568&Qo>19695&Qo<19696"}, {"reply": 94468, "next": 71500, "criterion": "Qa=2568&Qo>19697&Qo<19698"}, {"reply": 94487, "next": 71524, "criterion": "Qa=2569&Qo>19705&Qo<19706", "quest": 2569, "completes": 19706, "params": [[30, 19706]]}, {"reply": 94489, "next": 71527, "criterion": "Qf=2569&Qa!2570&Qf!2570"}, {"reply": 94550, "next": 71582, "criterion": "Qa=2570&Qo>19713&Qo<19714", "quest": 2570, "completes": 19714, "params": [[30, 19714]]}, {"reply": 94552, "next": 71584, "criterion": "Qf=2570&Qa!2571&Qf!2571"}, {"reply": 94566, "next": 71596, "criterion": "Qa=2571&Qo>19759&Qo<19722", "quest": 2571, "completes": 19722, "params": [[30, 19722]]}]},
+        {"message": 71502, "choices": [{"reply": 94448, "next": 71512, "criterion": "Qa=2568&Qo<19689"}, {"reply": 94454, "next": 71511, "criterion": "Qa=2568&Qo>19695&Qo<19696"}, {"reply": 94468, "next": 71500, "criterion": "Qa=2568&Qo>19697&Qo<19698"}, {"reply": 94487, "next": 71524, "criterion": "Qa=2569&Qo>19705&Qo<19706", "quest": 2569, "completes": 19706, "params": [[30, 19706]], "stagings": [20]}, {"reply": 94489, "next": 71527, "criterion": "Qf=2569&Qa!2570&Qf!2570"}, {"reply": 94550, "next": 71582, "criterion": "Qa=2570&Qo>19713&Qo<19714", "quest": 2570, "completes": 19714, "params": [[30, 19714]]}, {"reply": 94552, "next": 71584, "criterion": "Qf=2570&Qa!2571&Qf!2571"}, {"reply": 94566, "next": 71596, "criterion": "Qa=2571&Qo>19759&Qo<19722", "quest": 2571, "completes": 19722, "params": [[30, 19722]]}]},
         {"message": 71512, "choices": [{"reply": 94473, "next": 71514}]},
         {"message": 71514, "choices": [{"reply": 94471, "next": 71515}]},
         {"message": 71515, "choices": [{"reply": 94472, "quest": 2568, "completes": 19689, "params": [[30, 19689]]}]},
         {"message": 71511, "choices": [{"reply": 94453, "next": 71506, "quest": 2568, "completes": 19696, "params": [[30, 19696]]}]},
         {"message": 71506, "choices": []},
-        {"message": 71500, "choices": [{"reply": 94486, "next": 71517, "quest": 2568, "completes": 19698, "params": [[30, 19698]]}]},
+        {"message": 71500, "choices": [{"reply": 94486, "next": 71517, "quest": 2568, "completes": 19698, "params": [[30, 19698]], "stagings": [40]}]},
         {"message": 71517, "choices": [{"reply": 94475, "next": 71518}]},
         {"message": 71518, "choices": [{"reply": 94479, "next": 71519}]},
         {"message": 71519, "choices": [{"reply": 94478, "startsQuest": 2569, "params": [[34, 2569]]}]},
@@ -209104,6 +209104,7 @@
         {"message": 71581, "choices": [{"reply": 94546, "quest": 2570, "completes": 19749, "params": [[30, 19749]], "teleport": 243015174, "cell": 213}]}
       ],
       "openings": [
+        {"criterion": "Qf=2568&Qa!2569&Qf!2569", "message": 71517},
         {"criterion": "Qa=2568&Qo<19689", "message": 71502},
         {"criterion": "Qa=2568", "message": 71502},
         {"criterion": "Qa=2569&Qo>19705&Qo<19706", "message": 71502},
@@ -209124,7 +209125,7 @@
       "lines": [
         {"message": 71473, "choices": [{"reply": 94451, "next": 71503}]},
         {"message": 71503, "choices": [{"reply": 94450, "next": 71504}]},
-        {"message": 71504, "choices": [{"reply": 94452, "next": 71505, "quest": 2568, "completes": 19695, "params": [[30, 19695]]}]},
+        {"message": 71504, "choices": [{"reply": 94452, "next": 71505, "quest": 2568, "completes": 19695, "params": [[30, 19695]], "hidesNpcs": [8094], "beforeElement": -256895, "marks": -256895}]},
         {"message": 71505, "choices": []}
       ],
       "why": "The spirit of Guira (8094) beside the first dam [19,63], objective 19695 «Comunícate con el espíritu de Guira»: she bursts with anger (71473), stares (71503), projects her thoughts (71504, a cinematic of her past in the DPN) and fades as «Ver cómo vacila la silueta fantasmal» (94452) is chosen, leaving 71505. Client 3.8.2.5 NPC texts and Dofus pour les noobs «La fureur de la protectrice» (agents/results/source38_guides.md 2.3); the pairing of reply to line is inferred from the sense of the texts and the template order."

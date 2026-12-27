@@ -323,6 +323,21 @@
         4
       ],
       "criterion": "Qa=2552&Qo<19659"
+    },
+    {
+      "map": 243139843,
+      "stagings": [
+        40
+      ],
+      "criterion": "Qf=2568"
+    },
+    {
+      "map": 243139843,
+      "stagings": [
+        20
+      ],
+      "criterion": "Qf=2569",
+      "why": "Restore the Vagabonde statue's native Emeraude_OK illumination after Un vent de liberte is completed, including return visits and reconnects."
     }
   ],
   "inspections": [
@@ -515,6 +530,24 @@
         101
       ],
       "message": 1784
+    },
+    {
+      "map": 245631236,
+      "element": 542980,
+      "quest": 2568,
+      "objective": 19693,
+      "stagings": [
+        1
+      ]
+    },
+    {
+      "map": 243140865,
+      "element": 542981,
+      "quest": 2568,
+      "objective": 19694,
+      "stagings": [
+        201
+      ]
     }
   ],
   "elements": [
