@@ -188,6 +188,14 @@ namespace Jondo.Unity.Tests.World
                     Assert.Equal(MarkCodec.Token(clearIndex + 3), await Read(host));
                 }
                 else Assert.DoesNotContain(codec.Frames, f => f.Content is InfiniteDreamExitResponse);
+                if (!fail)
+                {
+                    // The guest returns to the same street after the owner's exit reply.
+                    // Its normal peer appearance is encoded by the guest's session, not
+                    // by the opaque owner codec, and must still reach the owner.
+                    var arrival = Assert.IsType<GameRolePlayShowActorsEvent>(wire.Decode(await Read(host)).Content);
+                    Assert.Equal(guest, Assert.Single(arrival.Actors).ActorId);
+                }
                 if (host.FromServer.DataAvailable)
                     Assert.Fail($"the owner heard {(await host.NextAny()).Opcode} after his dream exit");
                 Assert.Equal(fail, DreamHandler.IsGuest(guest));
